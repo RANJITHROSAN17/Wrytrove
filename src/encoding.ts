@@ -16,24 +16,47 @@ export interface DecodedFile {
   mixedLineEndings: boolean;
 }
 
+const textEncoder = new TextEncoder();
+const textDecoders: Record<'utf-8' | 'utf-16le' | 'utf-16be', TextDecoder> = {
+  'utf-8': new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }),
+  'utf-16le': new TextDecoder('utf-16le', { fatal: true, ignoreBOM: true }),
+  'utf-16be': new TextDecoder('utf-16be', { fatal: true, ignoreBOM: true }),
+};
+
 export function inspectLineEndings(input: string): { lineEnding: LineEnding; mixed: boolean } {
-  const counts: Record<LineEnding, number> = { LF: 0, CRLF: 0, CR: 0 };
+  if (!input.includes('\r')) return { lineEnding: 'LF', mixed: false };
+  let lf = 0, crlf = 0, cr = 0;
   let first: LineEnding | undefined;
-  for (const match of input.matchAll(/\r\n|\r|\n/g)) {
-    const value: LineEnding = match[0] === '\r\n' ? 'CRLF' : match[0] === '\r' ? 'CR' : 'LF';
-    first ??= value;
-    counts[value]++;
+  let pos = 0;
+  while (pos < input.length) {
+    const r = input.indexOf('\r', pos);
+    const n = input.indexOf('\n', pos);
+    if (r === -1 && n === -1) break;
+    if (n !== -1 && (r === -1 || n < r)) {
+      first ??= 'LF';
+      lf++;
+      pos = n + 1;
+    } else if (input.charCodeAt(r + 1) === 10) {
+      first ??= 'CRLF';
+      crlf++;
+      pos = r + 2;
+    } else {
+      first ??= 'CR';
+      cr++;
+      pos = r + 1;
+    }
   }
-  const types = (Object.keys(counts) as LineEnding[]).filter((key) => counts[key] > 0);
+  const counts: Record<LineEnding, number> = { LF: lf, CRLF: crlf, CR: cr };
+  const types = (['LF', 'CRLF', 'CR'] as const).filter((key) => counts[key] > 0);
   if (!types.length) return { lineEnding: 'LF', mixed: false };
-  const max = Math.max(...types.map((key) => counts[key]));
+  const max = Math.max(lf, crlf, cr);
   return { lineEnding: first && counts[first] === max ? first : types.find((key) => counts[key] === max)!, mixed: types.length > 1 };
 }
 
 export function decodeFile(bytes: Uint8Array): DecodedFile {
   if (bytes.length > MAX_FILE_BYTES) throw new Error(`This file is larger than the ${MAX_FILE_MIB} MiB safety limit.`);
   let encoding: TextEncoding = 'UTF-8';
-  let label = 'utf-8';
+  let label: 'utf-8' | 'utf-16le' | 'utf-16be' = 'utf-8';
   let skip = 0;
   if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
     encoding = 'UTF-8 BOM'; skip = 3;
@@ -49,11 +72,12 @@ export function decodeFile(bytes: Uint8Array): DecodedFile {
   let text: string;
   try {
     // ignoreBOM=true keeps a literal U+FEFF after the file's actual BOM.
-    text = new TextDecoder(label, { fatal: true, ignoreBOM: true }).decode(bytes.subarray(skip));
+    text = textDecoders[label].decode(skip ? bytes.subarray(skip) : bytes);
   } catch {
     throw new Error('This is not valid UTF-8 or BOM-marked UTF-16. No changes were made.');
   }
   if (text.includes('\0')) throw new Error('This file contains NUL bytes and may be binary. It was not opened.');
+  if (!text.includes('\r')) return { text, encoding, lineEnding: 'LF', mixedLineEndings: false };
   const endings = inspectLineEndings(text);
   return {
     text: text.replace(/\r\n|\r/g, '\n'),
@@ -64,6 +88,11 @@ export function decodeFile(bytes: Uint8Array): DecodedFile {
 }
 
 function ensureWellFormed(text: string): void {
+  const native = text as unknown as { isWellFormed?: () => boolean };
+  if (typeof native.isWellFormed === 'function') {
+    if (!native.isWellFormed()) throw new Error('Text contains an unpaired Unicode surrogate and cannot be safely saved.');
+    return;
+  }
   for (let i = 0; i < text.length; i++) {
     const ch = text.charCodeAt(i);
     if (ch >= 0xd800 && ch <= 0xdbff) {
@@ -79,14 +108,19 @@ export function encodeFile(text: string, encoding: TextEncoding, lineEnding: Lin
   ensureWellFormed(text);
   if (text.includes('\0')) throw new Error('Text contains a NUL character and cannot be safely saved.');
   const newline = lineEnding === 'CRLF' ? '\r\n' : lineEnding === 'CR' ? '\r' : '\n';
-  const source = text.replace(/\r\n|\r|\n/g, newline);
+  const source = lineEnding === 'LF' && !text.includes('\r')
+    ? text
+    : lineEnding !== 'LF' && !text.includes('\r') && !text.includes('\n')
+      ? text
+      : text.replace(/\r\n|\r|\n/g, newline);
   let result: Uint8Array;
-  if (encoding === 'UTF-8' || encoding === 'UTF-8 BOM') {
-    const body = new TextEncoder().encode(source);
-    result = new Uint8Array(body.length + (encoding === 'UTF-8 BOM' ? 3 : 0));
-    const offset = encoding === 'UTF-8 BOM' ? 3 : 0;
-    if (offset) result.set([0xef, 0xbb, 0xbf]);
-    result.set(body, offset);
+  if (encoding === 'UTF-8') {
+    result = textEncoder.encode(source);
+  } else if (encoding === 'UTF-8 BOM') {
+    const body = textEncoder.encode(source);
+    result = new Uint8Array(body.length + 3);
+    result.set([0xef, 0xbb, 0xbf]);
+    result.set(body, 3);
   } else {
     result = new Uint8Array(2 + source.length * 2);
     const little = encoding === 'UTF-16 LE';

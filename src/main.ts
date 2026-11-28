@@ -17,11 +17,13 @@ import { planConflictRetry, sameNativePath, saveAttempt, type ConflictChoice } f
 import { buildCompletionRequest, complete, listModels, runAction, DEFAULT_MODEL } from './ai';
 import { AI_PROVIDERS, AiSessionConsent, aiAttemptLedger, previewAiPayload, type AiCapability } from './ai-provider';
 import { MAX_ACTION_SELECTION, buildActionRequest, getAiAction, type AiActionId } from './ai-actions';
-import { hasPartialSessionMetadata, loadSession, loadSettings, saveSession, saveSettings, type SavedDocument, type Session, type Settings } from './storage';
+import { hasPartialSessionMetadata, loadSession, loadSettings, MAX_FONT_SIZE, MIN_FONT_SIZE, saveSession, saveSettings, type SavedDocument, type Session, type Settings } from './storage';
 import { chooseRestoreText, classifyDraft, nextJournalSequence, type DraftInput, type RecoveryRelation } from './recovery-journal';
+import { KeyUnavailableError, type JournalKeyRing } from './recovery-crypto';
+import { nativeJournalKeyProvider } from './journal-key';
 import { clearAllDrafts, commitDraft, deleteDraftsFor, readRecoveryDrafts, updateDraftCursor } from './recovery-journal-store';
 import { decideRestore, planRecoveryReview } from './recovery-review';
-import { buildAccessRows, pathInside, type AccessRow, type PanelFolder } from './access-panel';
+import { buildAccessRows, comparablePath, pathInside, type AccessRow, type PanelFolder } from './access-panel';
 import { isAccessRevokedError, listRevokedFolders, restoreFolderAccess, revokeFolderAccess } from './access-revocation';
 import { MARKDOWN_SAMPLE, PYTHON_SAMPLE } from './samples';
 import { icon } from './icons';
@@ -29,7 +31,7 @@ import { makeReviewTarget, reviewTargetIsCurrent, type ReviewTarget } from './ch
 import { readWorkspaceFile, type WorkspaceFile } from './workspace';
 import { Workbench } from './workbench';
 import { MarkdownPreview } from './markdown-preview';
-import { DictationEngine, LOCAL_SPEECH_ENDPOINTS, defaultDictationDependencies, joinDictatedText, normalizeChunkMs, normalizeSpeechLanguage, speechEndpoint, type DictationStatus } from './dictation';
+import { DictationEngine, LOCAL_SPEECH_ENDPOINTS, defaultDictationDependencies, joinDictatedText, normalizeChunkMs, normalizeSpeechLanguage, remapDictatedSpan, speechEndpoint, type DictationStatus } from './dictation';
 import { applyLineOperation, type LineOperation } from './line-ops';
 import { applySmartTypography, toggleBold, toggleBulletList, toggleHeading, toggleItalic, toggleInlineCode, toggleNumberedList, toggleQuote, toggleStrikethrough, toggleTaskList, wrapCodeBlock, wrapLink, type TextEdit } from './markdown-format';
 import { countTextStats, describeStats, isLargeDocument, type TextStats } from './word-stats';
@@ -39,7 +41,7 @@ import { collectTags, extractWikiLinks, resolveWikiTarget } from './notes';
 import { INDEXABLE_EXTENSIONS, MAX_INDEX_FILE_BYTES, NoteIndex } from './note-index';
 import { CoalescingQueue, resolveSavedNote, type SavedNoteTarget } from './note-index-update';
 import { buildMinimapBars, minimapAvailable, viewportFraction } from './minimap';
-import { focusAnnouncement, focusClassList, focusLabel, isAnyFocusActive, FOCUS_CLASSES, type FocusSettings } from './focus-mode';
+import { computeTypewriterScrollTop, focusAnnouncement, focusClassList, focusLabel, isAnyFocusActive, FOCUS_CLASSES, type FocusSettings } from './focus-mode';
 import { DEFAULT_CAPTURE_SNIPPET, DEFAULT_CAPTURE_SUFFIX, DEFAULT_DAILY_TEMPLATE, MAX_CAPTURE_CHARS, expandDailyTemplate, humanDate, isoTime, dailyNotePath, isSafeRelativePath } from './daily';
 
 const $ = <T extends HTMLElement = HTMLElement>(selector: string): T => {
@@ -108,6 +110,11 @@ class WrytroveApp {
   /** Document offset where this session's dictated run begins, and how much of it is dictated text. */
   private dictatedAnchor = 0;
   private dictatedLength = 0;
+  private dictationDocId = '';
+  private applyingDictation = false;
+  private journalKeyRing: JournalKeyRing | null = null;
+  private journalKeyError: string | null = null;
+  private redactedIds = new Set<string>();
   private recoveryBlocked = false;
   private recoveryCleanupFailed = false;
   private recoveryOperationBusy = false;
@@ -171,6 +178,7 @@ class WrytroveApp {
   private typewriterRaf = 0;
   private captureInFlight = false;
   private noteSubmitInFlight = false;
+  private noteDialogKind: 'daily' | 'template' = 'template';
 
   constructor() {
     const loaded = loadSettings();
@@ -210,13 +218,18 @@ class WrytroveApp {
     let restored = false;
     if (this.settings.recovery) {
       try {
+        if (desktop && this.settings.recoveryEncryption) await this.ensureJournalKey();
         const session = await loadSession();
         // A later quota-limited snapshot may have metadata but no current text.
         // Do not overwrite either record with the older restored session.
         this.partialRecovery = await hasPartialSessionMetadata();
         if (this.partialRecovery) { this.recoveryBlocked = true; this.recoveryFailed = true; }
         // Read every draft before creating any tab, so an unreadable journal cannot leave half-restored tabs.
-        const journal = await readRecoveryDrafts(null);
+        let journal = await readRecoveryDrafts(this.journalKeyRing);
+        if (desktop && !this.journalKeyRing && journal.locked.length > 0) {
+          const ring = await this.ensureJournalKey();
+          if (ring) journal = await readRecoveryDrafts(ring);
+        }
         // Sealed drafts need a key that is not loaded. Never replace them with older text.
         if (journal.locked.length) throw new Error('Recovery drafts are sealed with a key that is not loaded.');
         // A newer unfinished draft is reported on its own; the last complete recovery is still restored.
@@ -225,14 +238,17 @@ class WrytroveApp {
         const drafts = new Map(journal.drafts.map((draft) => [draft.docId, draft]));
         const snapshotIds = new Set(session?.documents.map((doc) => doc.id) ?? []);
         // Do not silently drop tabs from large saved sessions.
-        const relations = await this.draftRelations(session?.documents ?? [], drafts);
+        const { relations, baselines } = await this.draftRelations(session?.documents ?? [], drafts);
         for (const saved of session?.documents ?? []) {
           const draft = drafts.get(saved.id) ?? null;
           const relation = relations.get(saved.id) ?? null;
-          const decision = decideRestore(!!draft, !!draft && chooseRestoreText(saved.text, draft) === 'draft', relation);
+          const differs = !!draft && (!!saved.textRedacted || chooseRestoreText(saved.text, draft) === 'draft');
+          const decision = decideRestore(!!draft, differs, relation);
           // A draft that conflicts with the file on disk never replaces the text; it waits for the user.
           if (decision === 'review' && draft) this.pendingReview.set(saved.id, { draft, relation: relation ?? 'disk-newer' });
-          this.docs.push(this.restoreDoc(decision === 'draft' ? this.applyDraft(saved, draft) : saved));
+          const nextSaved = decision === 'draft' ? this.applyDraft(saved, draft, baselines.get(saved.id) ?? null) : saved;
+          if (decision !== 'draft' && saved.textRedacted) this.redactedIds.add(saved.id);
+          this.docs.push(this.restoreDoc(nextSaved));
         }
         // A draft without a snapshot tab becomes a recovered tab rather than being dropped.
         for (const draft of drafts.values()) if (!snapshotIds.has(draft.docId)) this.docs.push(this.recoveredDoc(draft));
@@ -299,10 +315,27 @@ class WrytroveApp {
     };
   }
 
+  private async ensureJournalKey(): Promise<JournalKeyRing | null> {
+    if (!desktop) return null;
+    if (this.journalKeyRing) return this.journalKeyRing;
+    try {
+      this.journalKeyRing = await nativeJournalKeyProvider.load();
+      this.journalKeyError = null;
+      return this.journalKeyRing;
+    } catch (error) {
+      this.journalKeyRing = null;
+      this.journalKeyError = error instanceof KeyUnavailableError ? error.message : this.errorText(error);
+      return null;
+    }
+  }
+
   private restoreDoc(saved: SavedDocument): Doc {
     const allowedEncoding: TextEncoding[] = ['UTF-8', 'UTF-8 BOM', 'UTF-16 LE', 'UTF-16 BE'];
     const allowedEnding: LineEnding[] = ['LF', 'CRLF', 'CR'];
-    return this.makeDoc(saved.name, saved.text, {
+    const initialText = saved.textRedacted && !saved.text && saved.sample
+      ? (saved.name === 'welcome.py' ? PYTHON_SAMPLE : saved.name === 'quick-notes.md' ? MARKDOWN_SAMPLE : '')
+      : saved.text;
+    return this.makeDoc(saved.name, initialText, {
       id: saved.id, ref: desktop && saved.path ? { kind: 'native', path: saved.path } : null,
       encoding: allowedEncoding.includes(saved.encoding) ? saved.encoding : 'UTF-8',
       savedEncoding: allowedEncoding.includes(saved.savedEncoding) ? saved.savedEncoding : saved.encoding,
@@ -322,12 +355,13 @@ class WrytroveApp {
     // Dirty tabs retain their drafts and their old hash for the save-time conflict check.
     for (const doc of this.docs) {
       if (doc.ref?.kind !== 'native' || this.dirty(doc)) continue;
+      const forceRedacted = this.redactedIds.has(doc.id);
       try {
         const file = await readNative(doc.ref.path);
         const hash = await sha256(file.bytes);
         // A clean tab adopts the identity from the freshly read bytes; dirty recovered tabs do not.
         doc.ref = file.ref;
-        if (hash === doc.hash) continue;
+        if (!forceRedacted && hash === doc.hash) continue;
         const decoded = decodeFile(file.bytes);
         const cursor = Math.min(doc.state.selection.main.head, decoded.text.length);
         doc.state = createEditorState(decoded.text, this.settings, (update) => this.onEditorUpdate(update), cursor);
@@ -336,6 +370,7 @@ class WrytroveApp {
         doc.lineEnding = doc.savedLineEnding = decoded.lineEnding;
         doc.mixedLineEndings = decoded.mixedLineEndings;
         doc.hash = hash;
+        this.redactedIds.delete(doc.id);
       } catch {
         // Keep the local snapshot. A later save checks for external changes or a missing file.
         this.toast(`Could not refresh ${doc.name} from disk. Showing the local recovery copy.`);
@@ -349,10 +384,14 @@ class WrytroveApp {
     doc.state = update.state;
     if (update.docChanged) {
       doc.revision++;
+      if (!this.applyingDictation && (this.dictation?.getStatus() === 'listening' || this.dictation?.getStatus() === 'starting')) {
+        this.remapDictatedRange(update);
+      }
       this.renderFiles();
       this.renderDiskChange();
       this.updateStatus();
       this.updateMarkdownPreview();
+      this.scheduleTypewriterScroll();
       this.scheduleRecovery();
       this.scheduleStats();
       this.cancelAi();
@@ -378,7 +417,7 @@ class WrytroveApp {
    * draft-only caret move does not have to be repeated here.
    */
   private sessionMetaKey(): string {
-    return JSON.stringify([this.activeId, this.docs.map((doc) => [
+    return JSON.stringify([this.activeId, desktop && this.settings.recoveryEncryption, this.docs.map((doc) => [
       doc.id, doc.name, refPath(doc.ref), doc.hash, doc.encoding, doc.savedEncoding,
       doc.lineEnding, doc.savedLineEnding, doc.mixedLineEndings, doc.override, doc.sample,
       doc.ref?.kind ?? null, doc.state.doc.eq(doc.savedDoc) ? 'clean' : 'dirty',
@@ -387,17 +426,23 @@ class WrytroveApp {
   }
 
   private snapshot(): Session {
+    const sealed = desktop && this.settings.recoveryEncryption && this.journalKeyRing !== null;
     return {
       version: 1, activeId: this.activeId,
-      documents: this.docs.map((doc) => ({
-        id: doc.id, name: doc.name, path: refPath(doc.ref), text: doc.state.doc.toString(),
-        savedText: doc.state.doc.eq(doc.savedDoc) ? null : doc.savedDoc.toString(),
-        encoding: doc.encoding, savedEncoding: doc.savedEncoding,
-        lineEnding: doc.lineEnding, savedLineEnding: doc.savedLineEnding,
-        mixedLineEndings: doc.mixedLineEndings, hash: doc.hash,
-        selection: doc.state.selection.main.head, languageOverride: doc.override,
-        sample: doc.sample, wasBrowserFile: doc.ref?.kind === 'browser',
-      })),
+      documents: this.docs.map((doc) => {
+        const redact = sealed && (!doc.sample || this.dirty(doc));
+        return {
+          id: doc.id, name: doc.name, path: refPath(doc.ref),
+          text: redact ? '' : doc.state.doc.toString(),
+          savedText: redact ? null : (doc.state.doc.eq(doc.savedDoc) ? null : doc.savedDoc.toString()),
+          ...(redact ? { textRedacted: true } : {}),
+          encoding: doc.encoding, savedEncoding: doc.savedEncoding,
+          lineEnding: doc.lineEnding, savedLineEnding: doc.savedLineEnding,
+          mixedLineEndings: doc.mixedLineEndings, hash: doc.hash,
+          selection: redact ? 0 : doc.state.selection.main.head, languageOverride: doc.override,
+          sample: doc.sample, wasBrowserFile: doc.ref?.kind === 'browser',
+        };
+      }),
     };
   }
 
@@ -407,30 +452,41 @@ class WrytroveApp {
     this.recoveryTimer = window.setTimeout(() => { void this.flushRecovery(); }, 1200);
   }
   /** Compares each restored draft with the file on disk. Unreadable files count as changed, so they go to review. */
-  private async draftRelations(documents: SavedDocument[], drafts: Map<string, DraftInput>): Promise<Map<string, RecoveryRelation>> {
+  private async draftRelations(documents: SavedDocument[], drafts: Map<string, DraftInput>): Promise<{ relations: Map<string, RecoveryRelation>; baselines: Map<string, string> }> {
     const relations = new Map<string, RecoveryRelation>();
+    const baselines = new Map<string, string>();
     for (const saved of documents) {
       const draft = drafts.get(saved.id);
-      if (!draft || !saved.path || !desktop || chooseRestoreText(saved.text, draft) === 'snapshot') continue;
+      if (!draft || !saved.path || !desktop || (!saved.textRedacted && chooseRestoreText(saved.text, draft) === 'snapshot')) continue;
       try {
         const contentHash = await sha256(encodeFile(draft.text, draft.encoding, draft.lineEnding));
+        let diskBytes: Uint8Array | null = null;
         let diskHash: string | null = null;
-        try { diskHash = await sha256((await readNative(saved.path)).bytes); } catch { diskHash = null; }
-        relations.set(saved.id, classifyDraft({ baseHash: draft.baseHash, contentHash }, diskHash));
+        try {
+          diskBytes = (await readNative(saved.path)).bytes;
+          diskHash = await sha256(diskBytes);
+        } catch { diskHash = null; }
+        const relation = classifyDraft({ baseHash: draft.baseHash, contentHash }, diskHash);
+        relations.set(saved.id, relation);
+        if (saved.textRedacted && relation === 'draft-newer' && diskBytes) {
+          try { baselines.set(saved.id, decodeFile(diskBytes).text); } catch { /* ignore unreadable baseline */ }
+        }
       } catch {
         relations.set(saved.id, 'disk-newer');
       }
     }
-    return relations;
+    return { relations, baselines };
   }
 
   /** Text of a tab's restored draft is applied only when it differs from the saved snapshot. */
-  private applyDraft(saved: SavedDocument, draft: DraftInput | null): SavedDocument {
-    if (!draft || chooseRestoreText(saved.text, draft) === 'snapshot') return saved;
+  private applyDraft(saved: SavedDocument, draft: DraftInput | null, diskBaseline: string | null = null): SavedDocument {
+    if (!draft || (!saved.textRedacted && chooseRestoreText(saved.text, draft) === 'snapshot')) return saved;
     // The saved baseline stays the file content; only the working text comes from the newer draft.
+    const savedText = saved.savedText ?? (saved.textRedacted ? (diskBaseline ?? (saved.path ? null : '')) : saved.text);
     return {
-      ...saved, text: draft.text, savedText: saved.savedText ?? saved.text, selection: draft.cursor,
+      ...saved, text: draft.text, savedText, selection: draft.cursor,
       encoding: draft.encoding, lineEnding: draft.lineEnding, hash: draft.baseHash ?? saved.hash,
+      textRedacted: false,
     };
   }
 
@@ -446,6 +502,11 @@ class WrytroveApp {
    * Each write is atomic in the journal, so a failure keeps the last complete draft.
    */
   private async writeJournal(): Promise<{ saved: boolean; quotaExceeded: boolean; textChanged: boolean }> {
+    let keyRing: JournalKeyRing | null = null;
+    if (desktop && this.settings.recoveryEncryption) {
+      keyRing = await this.ensureJournalKey();
+      if (!keyRing) return { saved: false, quotaExceeded: false, textChanged: true };
+    }
     const open = new Set(this.docs.map((doc) => doc.id));
     // True when any document's text, format or draft presence changed. A flush that only moved a
     // caret leaves the session snapshot valid, so the caller can skip rewriting it.
@@ -476,7 +537,7 @@ class WrytroveApp {
         // Same text and format: store only the caret. Re-sending every chunk here is what made a
         // click in a long document cost a full draft write.
         if (doc.journalSeq >= 0 && doc.journalCursor !== cursor) {
-          const moved = await updateDraftCursor(doc.id, doc.journalSeq, cursor);
+          const moved = await updateDraftCursor(doc.id, doc.journalSeq, cursor, keyRing);
           doc.journalCursor = moved ? cursor : null;
         }
         continue;
@@ -485,7 +546,7 @@ class WrytroveApp {
       const result = await commitDraft({
         docId: doc.id, pathToken: null, baseHash: doc.hash, sequence, timestamp: Date.now(),
         encoding: doc.encoding, lineEnding: doc.lineEnding, cursor, text,
-      });
+      }, keyRing);
       if (!result.saved) return { saved: false, quotaExceeded: result.quotaExceeded, textChanged: true };
       textChanged = true;
       doc.journalSeq = sequence;
@@ -619,6 +680,11 @@ class WrytroveApp {
     const next = this.docs.find((doc) => doc.id === id); if (!next) return;
     this.cancelAi(); clearGhost(this.view);
     this.activeId = id;
+    if (this.dictation?.getStatus() === 'listening' || this.dictation?.getStatus() === 'starting') {
+      this.dictationDocId = id;
+      this.dictatedAnchor = next.state.selection.main.head;
+      this.dictatedLength = 0;
+    }
     this.view.setState(next.state);
     this.applyEditorPreferences();
     if (this.findOpen) { openSearchPanel(this.view); this.updateSearchQuery(); }
@@ -937,9 +1003,18 @@ class WrytroveApp {
       const tab = el('div', `tab${active ? ' active' : ''}`);
       tab.setAttribute('role', 'tab'); tab.setAttribute('aria-selected', String(active)); tab.tabIndex = active ? 0 : -1;
       tab.title = fullPath || `${doc.name}${doc.sample ? ' (example)' : ''}`;
+      tab.dataset.dirty = String(dirty);
       tab.append(this.fileBadge(doc.name));
       const tabName = el('span', 'tab-name'); tabName.textContent = displayName; tab.append(tabName);
-      if (dirty) { const dot = el('span', 'dirty-dot'); dot.title = 'Unsaved changes'; tab.append(dot); }
+      if (dirty) {
+        const dot = el('span', 'dirty-dot');
+        dot.title = 'Unsaved changes';
+        dot.setAttribute('aria-hidden', 'true');
+        tab.append(dot);
+        const sr = el('span', 'sr-only');
+        sr.textContent = ', unsaved changes';
+        tab.append(sr);
+      }
       const close = el('button', 'tab-close'); close.type = 'button'; setIcon(close, 'close', 13); close.setAttribute('aria-label', `Close ${doc.name}`); close.title = `Close ${doc.name}`;
       close.addEventListener('click', (event) => { event.stopPropagation(); void this.closeDoc(doc.id); });
       tab.append(close); tab.addEventListener('click', () => this.switchDoc(doc.id));
@@ -958,9 +1033,14 @@ class WrytroveApp {
       tabs.append(tab);
 
       const item = el('button', `file-list-item${active ? ' active' : ''}`); item.type = 'button'; item.setAttribute('role', 'listitem');
+      item.dataset.dirty = String(dirty);
       item.title = fullPath || doc.name; item.append(this.fileBadge(doc.name));
       const itemName = el('span', 'file-list-name'); itemName.textContent = displayName; item.append(itemName);
-      if (dirty) { const dot = el('span', 'dirty-dot'); dot.title = 'Unsaved changes'; item.append(dot); }
+      if (dirty) {
+        const state = el('span', 'file-list-state'); state.textContent = 'MODIFIED'; state.setAttribute('aria-hidden', 'true'); item.append(state);
+        const dot = el('span', 'dirty-dot'); dot.title = 'Unsaved changes'; dot.setAttribute('aria-hidden', 'true'); item.append(dot);
+        const sr = el('span', 'sr-only'); sr.textContent = ', unsaved changes'; item.append(sr);
+      }
       else if (doc.sample) { const tag = el('span', 'file-list-state'); tag.textContent = 'SAMPLE'; item.append(tag); }
       item.addEventListener('click', () => this.switchDoc(doc.id)); list.append(item);
     }
@@ -1389,12 +1469,19 @@ class WrytroveApp {
       const view = this.view;
       if (!view) return;
       const head = view.state.selection.main.head;
-      const height = view.scrollDOM.clientHeight;
-      const block = view.lineBlockAt(head);
-      const target = block.top - height / 2 + block.height / 2;
       const scroller = view.scrollDOM;
-      const desired = Math.max(0, Math.min(scroller.scrollHeight - height, scroller.scrollTop + target));
-      if (Math.abs(desired - scroller.scrollTop) > 4) scroller.scrollTop = desired;
+      const block = view.lineBlockAt(head);
+      const scrollerRect = scroller.getBoundingClientRect();
+      const docTopOffset = view.documentTop - (scrollerRect.top + scroller.clientTop) + scroller.scrollTop;
+      const desired = computeTypewriterScrollTop({
+        blockTop: block.top,
+        blockHeight: block.height,
+        docTopOffset,
+        clientHeight: scroller.clientHeight,
+        scrollHeight: scroller.scrollHeight,
+        currentScrollTop: scroller.scrollTop,
+      });
+      if (desired !== null) scroller.scrollTop = desired;
     });
   }
 
@@ -1627,6 +1714,7 @@ class WrytroveApp {
 
   private openTemplateDialog(kind: 'daily' | 'template'): void {
     if (!this.workbench.workspaceNames().length) { this.toast('Open a folder first — new notes are written into it.'); return; }
+    this.noteDialogKind = kind;
     const now = new Date();
     $('#note-dialog-eyebrow').textContent = kind === 'daily' ? "TODAY'S NOTE" : 'NEW NOTE FROM TEMPLATE';
     $('#note-dialog-title').textContent = kind === 'daily' ? "Today's note" : 'Create a note';
@@ -1662,7 +1750,7 @@ class WrytroveApp {
       const opened = await this.openFolderNote(null, relative, body);
       if (!opened) { $('#note-dialog-status').textContent = 'The note was not created. Review the error message and try again.'; return; }
       this.settings.daily.template = $<HTMLTextAreaElement>('#note-template').value.slice(0, 50_000);
-      this.settings.daily.folder = folder;
+      if (this.noteDialogKind === 'daily') this.settings.daily.folder = folder;
       this.persistSettings();
       $<HTMLDialogElement>('#note-dialog').close();
     } catch (error) { $('#note-dialog-status').textContent = this.errorText(error); }
@@ -1725,7 +1813,7 @@ class WrytroveApp {
   /* Zoom ----------------------------------------------------------------------------------- */
 
   private zoom(delta: number | 'reset'): void {
-    const next = delta === 'reset' ? 14 : Math.max(11, Math.min(28, this.settings.fontSize + delta));
+    const next = delta === 'reset' ? 14 : Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, this.settings.fontSize + delta));
     if (next === this.settings.fontSize) return;
     this.settings.fontSize = next;
     this.persistSettings();
@@ -1749,14 +1837,19 @@ class WrytroveApp {
 
   private renderRecoveryStatus(): void {
     const status = $('#recovery-status');
+    const encrypted = desktop && this.settings.recoveryEncryption;
     const label = this.settingsReadFailed ? 'Recovery paused — settings unavailable'
       : this.recoveryBlocked ? 'Recovery paused — save your work'
       : this.recoveryCleanupFailed && !this.settings.recovery ? 'Recovery off — old copy not removed'
-      : this.recoveryFailed && this.settings.recovery ? 'Recovery unavailable — save your work'
-      : this.settings.recovery ? 'Local session recovery on' : 'Session recovery off';
+      : (this.recoveryFailed || (encrypted && !this.journalKeyRing && !!this.journalKeyError)) && this.settings.recovery ? 'Recovery unavailable — save your work'
+      : this.settings.recovery ? (encrypted ? 'Encrypted recovery on (DPAPI key)' : 'Local session recovery on') : 'Session recovery off';
     status.replaceChildren(el('span', 'status-dot'), document.createTextNode(' '), el('span'));
     status.lastElementChild!.textContent = label;
-    status.title = this.settings.recovery ? 'Recovery copies are stored locally, unencrypted. They are not backups.' : 'Save important work to files. Recovery copies are not backups.';
+    status.title = !this.settings.recovery
+      ? 'Save important work to files. Recovery copies are not backups.'
+      : encrypted
+        ? 'Recovery drafts are sealed locally with AES-256-GCM using a Windows DPAPI key. They are not backups.'
+        : 'Recovery copies are stored locally, unencrypted. They are not backups.';
   }
 
   private renderStorageWarning(): void {
@@ -1804,6 +1897,8 @@ class WrytroveApp {
     // Journal the copy first, while the original draft is still held, so no crash window loses the text.
     const result = await this.writeJournal();
     if (!result.saved) {
+      const idx = this.docs.indexOf(copy);
+      if (idx >= 0) this.docs.splice(idx, 1);
       this.toast('Could not save the draft copy. The recovered draft is still kept; try again.');
       this.renderAll();
       return;
@@ -1813,6 +1908,7 @@ class WrytroveApp {
     this.journaledIds.delete(id);
     doc.journalKey = null;
     this.switchDoc(copy.id);
+    await this.flushRecovery();
     this.renderAll();
     this.toast(`Opened the recovered draft as “${copy.name}”.`);
   }
@@ -1881,7 +1977,8 @@ class WrytroveApp {
     // Text lands where the caret is, so an unfocused editor would swallow it silently.
     if (!this.view) { this.announceDictation('No document is open to dictate into.'); return; }
     this.view.focus();
-    this.dictatedAnchor = this.view.state.doc.length;
+    this.dictationDocId = this.activeId;
+    this.dictatedAnchor = this.view.state.selection.main.head;
     this.dictatedLength = 0;
     const endpoint = speechEndpoint(settings.endpoint);
     this.dictation = new DictationEngine(
@@ -1897,24 +1994,51 @@ class WrytroveApp {
 
   private stopDictation(): void {
     this.dictation?.stop();
+    this.dictationDocId = '';
+    this.dictatedAnchor = 0;
+    this.dictatedLength = 0;
     this.renderDictationStatus('off');
   }
 
+  private remapDictatedRange(update: ViewUpdate): void {
+    if (this.dictationDocId !== this.activeId) return;
+    const next = remapDictatedSpan(
+      this.dictatedAnchor,
+      this.dictatedLength,
+      (pos, assoc) => update.changes.mapPos(pos, assoc),
+    );
+    this.dictatedAnchor = next.anchor;
+    this.dictatedLength = next.length;
+  }
+
   /**
-   * Recognised text is appended to the run this session owns. Replacing only that run means the
-   * separator the recogniser left out really is inserted, and anything the user typed after the
-   * dictated text survives the next chunk. One transaction per chunk, so a single undo removes a
-   * whole sentence rather than one character at a time.
+   * Recognised text is applied to the run owned by this dictation session (anchored where
+   * dictation started or remapped across user edits). One transaction per chunk means a single
+   * undo removes a whole phrase rather than one character at a time.
    */
   private insertDictatedText(text: string): void {
-    if (!this.view) return;
-    const current = this.view.state.doc.sliceString(this.dictatedAnchor, this.dictatedAnchor + this.dictatedLength);
+    if (!this.view || (this.dictation?.getStatus() !== 'listening' && this.dictation?.getStatus() !== 'starting')) return;
+    if (this.dictationDocId !== this.activeId) {
+      this.dictationDocId = this.activeId;
+      this.dictatedAnchor = this.view.state.selection.main.head;
+      this.dictatedLength = 0;
+    }
+    const docLen = this.view.state.doc.length;
+    const from = Math.max(0, Math.min(this.dictatedAnchor, docLen));
+    const to = Math.max(from, Math.min(from + this.dictatedLength, docLen));
+    const current = this.view.state.doc.sliceString(from, to);
     const merged = joinDictatedText(current, text);
+    const head = this.view.state.selection.main.head;
+    const caretInSpan = head >= from && head <= to;
     const transaction = this.view.state.update({
-      changes: { from: this.dictatedAnchor, to: this.dictatedAnchor + this.dictatedLength, insert: merged },
+      changes: { from, to, insert: merged },
+      ...(caretInSpan ? { selection: { anchor: from + merged.length } } : {}),
       userEvent: 'input.dictation',
     });
-    this.view.dispatch(transaction);
+    this.applyingDictation = true;
+    try { this.view.dispatch(transaction); }
+    finally { this.applyingDictation = false; }
+    this.dictatedAnchor = from;
     this.dictatedLength = merged.length;
     this.view.focus();
   }
@@ -1990,8 +2114,15 @@ class WrytroveApp {
     $('#wrap-button').setAttribute('aria-pressed', String(this.settings.wrap));
     $('#setting-wrap').setAttribute('aria-checked', String(this.settings.wrap));
     $('#setting-recovery').setAttribute('aria-checked', String(this.settings.recovery));
+    $('#setting-recovery-encryption').setAttribute('aria-checked', String(desktop && this.settings.recoveryEncryption));
     $('#setting-recent').setAttribute('aria-checked', String(this.settings.rememberRecent));
     $<HTMLButtonElement>('#setting-recovery').disabled = this.settingsReadFailed || this.recoveryOperationBusy || (!this.settings.recovery && this.recoveryCleanupFailed);
+    $<HTMLButtonElement>('#setting-recovery-encryption').disabled = !desktop || this.settingsReadFailed || this.recoveryOperationBusy;
+    $('#setting-recovery-encryption-note').textContent = !desktop
+      ? 'Desktop app only: the Windows desktop app seals recovery drafts with AES-256-GCM using a Windows DPAPI key.'
+      : this.journalKeyError
+        ? `Could not load the Windows DPAPI sealing key: ${this.journalKeyError}`
+        : 'Seal local recovery drafts with AES-256-GCM using a Windows DPAPI key.';
     $<HTMLButtonElement>('#setting-recent').disabled = this.settingsReadFailed;
     $<HTMLSelectElement>('#setting-theme').value = this.settings.theme;
     $<HTMLSelectElement>('#setting-font').value = String(this.settings.fontSize);
@@ -2070,6 +2201,11 @@ class WrytroveApp {
     const list = $('#access-leases-list');
     const status = $('#access-leases-status');
     status.textContent = '';
+    if (!desktop) {
+      list.replaceChildren();
+      status.textContent = 'Folder access leases are managed in the Windows desktop app.';
+      return;
+    }
     let revoked: string[];
     try {
       revoked = await listRevokedFolders();
@@ -2079,12 +2215,28 @@ class WrytroveApp {
       return;
     }
     const openPaths = this.docs.map((doc) => refPath(doc.ref)).filter((path): path is string => !!path);
-    const folders: PanelFolder[] = this.workbench.nativeFolders().map((folder) => ({
-      path: folder.path,
-      name: folder.name,
-      inWorkspace: true,
-      openDocuments: openPaths.filter((path) => pathInside(folder.path, path)).length,
-    }));
+    const seen = new Set<string>();
+    const folders: PanelFolder[] = [];
+    for (const folder of this.workbench.nativeFolders()) {
+      seen.add(comparablePath(folder.path));
+      folders.push({
+        path: folder.path,
+        name: folder.name,
+        inWorkspace: true,
+        openDocuments: openPaths.filter((path) => pathInside(folder.path, path)).length,
+      });
+    }
+    for (const folder of this.workbench.knownNativeFolders()) {
+      const key = comparablePath(folder.path);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      folders.push({
+        path: folder.path,
+        name: folder.name,
+        inWorkspace: false,
+        openDocuments: openPaths.filter((path) => pathInside(folder.path, path)).length,
+      });
+    }
     const rows = buildAccessRows(folders, revoked);
     list.replaceChildren(...rows.map((row) => this.accessLeaseItem(row)));
     if (!rows.length) status.textContent = 'No folders are open or revoked.';
@@ -2157,7 +2309,7 @@ class WrytroveApp {
       case 'settings': this.showDialog('settings-dialog'); void this.renderAccessLeases(); break;
       case 'shortcuts': this.showDialog('help-dialog'); break;
       case 'ai': this.toggleAiPanel(); break;
-      case 'about': await this.confirm('A little space for big ideas.', `Wrytrove 0.4.0 is an open-source text and code editor. Your files stay yours. This is an early preview; save important work regularly.`, [{ id: 'ok', label: 'Sounds good', style: 'primary' }], 'ABOUT WRYTROVE'); break;
+      case 'about': await this.confirm('A little space for big ideas.', `Wrytrove 0.5.0 is an open-source text and code editor. Your files stay yours. This is an early preview; save important work regularly.`, [{ id: 'ok', label: 'Sounds good', style: 'primary' }], 'ABOUT WRYTROVE'); break;
       case 'bold': case 'italic': case 'code': case 'strike': case 'link': case 'quote': case 'bullets': case 'numbers': case 'tasks': case 'code-block': case 'smart-typography': case 'heading':
         this.runFormat(action); break;
       case 'line-duplicate':
@@ -2528,6 +2680,7 @@ class WrytroveApp {
       else { this.recentClearFailed = true; this.renderStorageWarning(); this.toast('Could not clear stored recent file paths.'); }
     });
     $('#setting-recovery').addEventListener('click', () => { void this.toggleRecovery(); });
+    $('#setting-recovery-encryption').addEventListener('click', () => { void this.toggleRecoveryEncryption(); });
     $('#retry-recovery-cleanup').addEventListener('click', () => { void this.retryRecoveryCleanup(); });
     $('#disk-change-reload').addEventListener('click', () => { void this.reloadActiveFromDisk(); });
     $('#save-metadata-dismiss').addEventListener('click', () => { $('#save-metadata-warning').hidden = true; });
@@ -2657,6 +2810,11 @@ class WrytroveApp {
     try {
       const result = await saveSession(null);
       if (!result.saved) throw new Error('Could not remove recovery data.');
+      await clearAllDrafts();
+      this.journaledIds.clear();
+      this.pendingReview.clear();
+      for (const doc of this.docs) { doc.journalKey = null; doc.journalCursor = null; }
+      this.sessionKey = '';
       this.recoveryCleanupFailed = false;
       this.recoveryBlocked = false;
       this.partialRecovery = false;
@@ -2666,6 +2824,40 @@ class WrytroveApp {
       this.recoveryCleanupFailed = true;
       return false;
     } finally { this.renderRecoveryStatus(); this.renderStorageWarning(); }
+  }
+
+  private async toggleRecoveryEncryption(): Promise<void> {
+    if (!desktop || this.recoveryOperationBusy || this.settingsReadFailed) return;
+    this.recoveryOperationBusy = true;
+    this.renderStorageWarning();
+    try {
+      const next = !this.settings.recoveryEncryption;
+      if (next) {
+        const ring = await this.ensureJournalKey();
+        if (!ring) {
+          this.toast('Could not load the Windows DPAPI sealing key. Recovery encryption was not enabled.');
+          return;
+        }
+      }
+      this.settings.recoveryEncryption = next;
+      const persisted = this.persistSettings();
+      // Force all dirty tabs to rewrite in the new encryption mode cleanly.
+      for (const doc of this.docs) { doc.journalKey = null; doc.journalCursor = null; }
+      this.sessionKey = '';
+      if (this.settings.recovery && !this.recoveryBlocked) {
+        const ok = await this.flushRecovery();
+        if (!ok) {
+          this.toast('Could not rewrite recovery copies under the updated encryption setting.');
+          return;
+        }
+      }
+      this.toast(next
+        ? (persisted ? 'Recovery drafts are now sealed with your Windows DPAPI key.' : 'Recovery encryption is on for this session.')
+        : 'Recovery draft encryption turned off.');
+    } finally {
+      this.recoveryOperationBusy = false;
+      this.applySettings();
+    }
   }
 
   private async retryRecoveryCleanup(): Promise<void> {
@@ -2727,6 +2919,7 @@ class WrytroveApp {
       if (document.querySelector('dialog[open]')) return;
       if (this.findOpen) { event.preventDefault(); this.closeFind(); return; }
       if (this.view && hasGhost(this.view)) { event.preventDefault(); clearGhost(this.view); this.renderAiStatus(); return; }
+      if (this.settings.focus.zen) { event.preventDefault(); this.toggleFocus('zen'); return; }
       this.closeMenus(); return;
     }
     if (document.querySelector('dialog[open]')) return;
@@ -2741,9 +2934,9 @@ class WrytroveApp {
     if (mod && event.altKey && key === 'n') { event.preventDefault(); event.stopPropagation(); this.openCapture(); return; }
     if (mod && event.altKey && key === 'd') { event.preventDefault(); event.stopPropagation(); this.openDailyNote(); return; }
     if (mod && event.altKey && key === 'b') { event.preventDefault(); event.stopPropagation(); this.toggleNotesPanel(); return; }
-    if (mod && !event.altKey && (key === '+' || key === '=' || key === '-' || key === '0')) {
+    if (mod && !event.altKey && (key === '+' || key === '=' || key === '-' || key === '_' || key === '0')) {
       event.preventDefault(); event.stopPropagation();
-      this.zoom(key === '0' ? 'reset' : key === '-' ? -(event.shiftKey ? 2 : 1) : event.shiftKey ? 2 : 1);
+      this.zoom(key === '0' ? 'reset' : (key === '-' || key === '_') ? -(event.shiftKey ? 2 : 1) : event.shiftKey ? 2 : 1);
       return;
     }
     if (mod && event.shiftKey && event.code === 'KeyO') { event.preventDefault(); event.stopPropagation(); this.showTabOutline(); return; }

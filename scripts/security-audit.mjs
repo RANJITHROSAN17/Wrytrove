@@ -113,12 +113,12 @@ for (const relative of sourcePaths) {
   const source = await text(relative);
   if (source.includes("@tauri-apps/plugin-http")) networkImportPaths.push(relative);
 }
-const allowedNetworkImportPaths = ['src/ai.ts', 'src/arena.ts'];
+const allowedNetworkImportPaths = ['src/ai.ts', 'src/arena.ts', 'src/dictation.ts'];
 for (const path of networkImportPaths) {
   if (!allowedNetworkImportPaths.includes(path)) failures.push(`unexpected native HTTP import in ${path}`);
 }
-if (!networkImportPaths.includes('src/ai.ts') || !networkImportPaths.includes('src/arena.ts')) {
-  failures.push('expected AI transport modules are missing their explicit HTTP boundary');
+if (!networkImportPaths.includes('src/ai.ts') || !networkImportPaths.includes('src/arena.ts') || !networkImportPaths.includes('src/dictation.ts')) {
+  failures.push('expected AI/speech transport modules are missing their explicit HTTP boundary');
 }
 
 warnings.push('This is a static boundary audit, not a penetration test or Windows ACL/reparse-point race test.');

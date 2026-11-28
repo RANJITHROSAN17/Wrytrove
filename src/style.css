@@ -146,7 +146,10 @@ svg { flex: none; vertical-align: middle; }
 
 .file-list-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; flex: 1; }
 .file-list-state { font-size: 9px; color: var(--dim); padding-left: 5px; }
-.dirty-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent-strong); display: inline-block; flex: none; margin-left: 7px; }
+.dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent-strong); border: 1.5px solid var(--text); display: inline-block; flex: none; margin-left: 7px; }
+@media (forced-colors: active) {
+  .dirty-dot { forced-color-adjust: none; background: Highlight; border-color: CanvasText; }
+}
 .sidebar-spacer { flex: 1; min-height: 20px; }
 .ai-card { width: 100%; display: flex; align-items: flex-start; text-align: left; gap: 11px; padding: 15px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text); }
 .ai-card:hover { border-color: var(--accent-strong); }

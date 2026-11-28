@@ -16,6 +16,7 @@ export const indentCompartment = new Compartment();
 export const spellcheckCompartment = new Compartment();
 export const focusCompartment = new Compartment();
 export const smartCompartment = new Compartment();
+export const rulerCompartment = new Compartment();
 
 const colors = HighlightStyle.define([
   { tag: tags.comment, color: 'var(--dim)', fontStyle: 'italic' },
@@ -124,24 +125,46 @@ function typewriterExtension(enabled: boolean): Extension {
   });
 }
 
+export interface SmartTypingEdit {
+  changes: { from: number; to: number; insert: string };
+  selection: { anchor: number };
+  userEvent: 'input.type';
+}
+
+/**
+ * Compute the smart-typography transaction for a single typed character, using only a bounded
+ * two-character context window instead of serializing the entire document on every keystroke.
+ * For pair conversions (`--` -> `—`, `..` -> `…`), `from - 1` is replaced so the trigger character
+ * does not remain behind.
+ */
+export function computeSmartTypingEdit(state: EditorState, from: number, to: number, text: string): SmartTypingEdit | null {
+  if (text.length !== 1 || from !== to) return null;
+  // Only rewrite when the document looks like prose; code and config files keep ASCII quotes.
+  const line = state.doc.lineAt(from);
+  if (/^\s{0,3}(?:[`>#|]|[-*+]\s|\d+[.)]\s)/u.test(line.text)) return null;
+  const windowStart = Math.max(0, from - 2);
+  const context = state.sliceDoc(windowStart, from);
+  const replacement = smartCharacter(context, context.length, text);
+  if (!replacement || replacement === text) return null;
+  const replacePrev = (text === '.' || text === '-') && from > 0;
+  const editFrom = replacePrev ? from - 1 : from;
+  return {
+    changes: { from: editFrom, to, insert: replacement },
+    selection: { anchor: editFrom + replacement.length },
+    userEvent: 'input.type',
+  };
+}
+
 /**
  * Smart typography while typing. Only a single typed character with no selection is considered,
  * so pastes, IME composition, undo and multi-cursor edits are never rewritten.
  */
 function smartTypingExtension(): Extension {
   return EditorView.inputHandler.of((view, from, to, text) => {
-    if (text.length !== 1 || from !== to) return false;
     if (view.composing) return false;
-    // Only rewrite when the document looks like prose; code and config files keep ASCII quotes.
-    const line = view.state.doc.lineAt(from);
-    if (/^\s{0,3}(?:[`>#|]|[-*+]\s|\d+[.)]\s)/u.test(line.text)) return false;
-    const replacement = smartCharacter(view.state.doc.toString(), from, text);
-    if (!replacement || replacement === text) return false;
-    view.dispatch({
-      changes: { from, to, insert: replacement },
-      selection: { anchor: from + replacement.length },
-      userEvent: 'input.type',
-    });
+    const edit = computeSmartTypingEdit(view.state, from, to, text);
+    if (!edit) return false;
+    view.dispatch(edit);
     return true;
   });
 }
@@ -172,7 +195,7 @@ export function createEditorState(text: string, settings: Settings, onUpdate: (u
       focusField,
       focusCompartment.of(typewriterExtension(settings.focus.typewriter)),
       smartCompartment.of(settings.smart ? smartTypingExtension() : []),
-      rulerExtension(settings.maxLineLength),
+      rulerCompartment.of(rulerExtension(settings.maxLineLength)),
       spellcheckCompartment.of(EditorView.contentAttributes.of({ spellcheck })),
       Prec.highest(keymap.of([
         { key: 'Tab', run: acceptGhost },
@@ -201,6 +224,7 @@ export function applyEditorExtensions(view: EditorView, settings: Settings): voi
     focusCompartment.reconfigure(typewriterExtension(settings.focus.typewriter)),
     spellcheckCompartment.reconfigure(EditorView.contentAttributes.of({ spellcheck: settings.spellcheck ? 'true' : 'false' })),
     smartCompartment.reconfigure(settings.smart ? smartTypingExtension() : []),
+    rulerCompartment.reconfigure(rulerExtension(settings.maxLineLength)),
     focusEffect.of(settings.focus),
   ] });
 }

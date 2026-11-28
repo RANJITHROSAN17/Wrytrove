@@ -11,7 +11,7 @@ const root = resolve(import.meta.dirname, '..');
 const helper = resolve(root, 'scripts/release.mjs');
 const TAG = `v${(JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')) as { version: string }).version}`;
 const COMMIT = 'a'.repeat(40);
-const INSTALLER = 'Wrytrove_0.4.0_x64-setup.exe';
+const INSTALLER = `Wrytrove_${TAG.slice(1)}_x64-setup.exe`;
 
 let scratch: string;
 let baseRelease: string;
