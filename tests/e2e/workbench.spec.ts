@@ -45,6 +45,11 @@ async function freshProject(page: Page, multiRoot = false, inbox = false) {
           if (!options?.create) throw new DOMException('Not found', 'NotFoundError');
           const created = dir(child, []); entries.push(created); win.__projectCreates!++; return created;
         },
+        removeEntry: async (child: string) => {
+          const idx = entries.findIndex((entry) => entry.name === child);
+          if (idx < 0) throw new DOMException('Not found', 'NotFoundError');
+          entries.splice(idx, 1);
+        },
         resolve: async (target: Handle) => {
           const find = (node: Handle, path: string[]): string[] | null => {
             if (node === target) return path;
@@ -512,4 +517,45 @@ test('an external edit during incremental verification is reported instead of pu
   await expect(page.locator('#all-tags')).not.toContainText('#saved');
   await page.locator('#index-notes-button').click();
   await expect(page.locator('#all-tags')).toContainText('#external');
+});
+
+test('custom keybindings, locale RTL switching, ask-document zero-match, and reviewable note move', async ({ page }) => {
+  await freshProject(page, false, true);
+  // 1. Settings: locale switching (en -> ar RTL -> reload -> en LTR) and keybinding conflict/reset
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+,');
+  await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+  await page.locator('#setting-locale').selectOption('ar');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'ar');
+  await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+  const saveInput = page.getByLabel('Save shortcut');
+  await saveInput.fill('Ctrl+Shift+P');
+  await saveInput.dispatchEvent('change');
+  await expect(page.locator('#setting-keybindings-status')).toContainText('Ctrl+Shift+P');
+  await page.locator('#setting-keybindings-reset').click();
+  await expect(page.getByLabel('Save shortcut')).toHaveValue('Ctrl+S');
+  await page.locator('#setting-locale').selectOption('en');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+  await expect(page.locator('html')).toHaveAttribute('dir', 'ltr');
+  await page.getByRole('button', { name: 'Close settings' }).click();
+
+  // 2. Ask this document handles zero-match query locally without network requests
+  await page.locator('[data-menu="edit"]').click();
+  await page.locator('[data-menu-panel="edit"] [data-action="ai-ask"]').click();
+  await page.locator('#ai-ask-question').fill('zzzznonexistentterm');
+  await page.locator('#ai-ask-run').click();
+  await expect(page.locator('#ai-ask-result')).toBeVisible();
+  await expect(page.locator('#ai-ask-answer')).toHaveText('Not found in the sent scope.');
+
+  // 3. Reviewable Move/Rename note previews and commits inside workspace
+  await openFolder(page);
+  await page.locator('[data-menu="notes"]').click();
+  await page.locator('[data-menu-panel="notes"] [data-action="move-note"]').click();
+  await expect(page.getByRole('heading', { name: 'Move or rename note' })).toBeVisible();
+  await page.locator('#move-note-source').selectOption({ label: 'docs/readme.md' });
+  await page.locator('#move-note-dest').fill('docs/moved-readme.md');
+  await page.locator('#move-note-preview').click();
+  await expect(page.locator('#move-note-plan')).toBeVisible();
+  await page.locator('#move-note-commit').click();
+  await expect(page.locator('#toast')).toContainText('docs/moved-readme.md');
 });

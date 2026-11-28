@@ -633,6 +633,29 @@ html.zen-mode #editor-shell { flex-direction: column; }
 .access-lease-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid var(--line-soft); border-radius: 6px; padding: 8px 10px; font-size: 12px; }
 .access-lease-list small { display: block; color: var(--muted); font-size: 11px; line-height: 1.4; }
 
+/* Custom keybindings, Ask-Document citations, Move-note preview, and RTL shell alignment */
+.keybindings-section { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
+.keybindings-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.keybindings-header h3 { margin: 0; font-size: 14px; }
+.keybinding-list { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 6px; }
+.keybinding-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; border: 1px solid var(--line-soft); border-radius: 6px; padding: 6px 10px; font-size: 12px; }
+.keybinding-input { width: 132px; font-family: var(--mono, ui-monospace, monospace); font-size: 11.5px; }
+.keybinding-protected { color: var(--dim); font-size: 10.5px; margin-left: 6px; }
+
+.ask-outcome-badge { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+.ask-outcome-badge.not-found { color: var(--syntax-orange); border-color: var(--syntax-orange); }
+.ask-citation-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.ask-citation-badge { display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; padding: 3px 8px; font-size: 11px; border: 1px solid var(--line); background: var(--surface); color: var(--text); }
+button.ask-citation-badge.verified:hover { border-color: var(--accent-strong); background: var(--hover); }
+.ask-citation-badge.unverified { color: var(--syntax-orange); border-color: var(--syntax-orange); }
+
+.move-note-plan { margin: 8px 0 12px; border: 1px solid var(--line-soft); border-radius: 8px; padding: 10px; background: var(--surface); }
+.move-note-edits { list-style: none; margin: 6px 0 0; padding: 0; max-height: 220px; overflow: auto; display: grid; gap: 6px; }
+.move-note-edits li label { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
+.move-ambiguous-badge { margin-left: auto; font-size: 10px; font-weight: 600; color: var(--syntax-orange); border: 1px solid var(--syntax-orange); border-radius: 999px; padding: 1px 6px; }
+
+html[dir="rtl"] .editor .cm-editor { direction: ltr; text-align: left; }
+
 /* Bounded large-file windows live outside the editor and its document state. */
 .large-file-modal { width: min(58rem, calc(100vw - 2rem)); }
 .large-file-modal p, #large-results code { overflow-wrap: anywhere; }

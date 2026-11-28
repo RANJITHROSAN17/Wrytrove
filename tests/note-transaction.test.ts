@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   executeNoteMoveTransaction,
+  planNoteMove,
   planNoteMoveTransaction,
   type NoteFileSnapshot,
   type NoteTransactionFs,
@@ -110,6 +111,32 @@ describe('note rename/move transaction planner and executor', () => {
     expect(result.manualCopyPath).toBe('notes/alpha.md');
     expect(store.has('notes/alpha.md')).toBe(true);
     expect(store.has('notes/beta.md')).toBe(false);
+    expect(getIndexRebuilt()).toBe(0);
+  });
+
+  it('updates only manually checked lines when duplicate wikilinks appear in one note and reports partial if remove fails', async () => {
+    const files: NoteFileSnapshot[] = [
+      { path: 'notes/alpha.md', content: '# Alpha', sha256: 'h-alpha' },
+      { path: 'archive/alpha.md', content: '# Old Alpha', sha256: 'h-old' },
+      { path: 'notes/ref.md', content: 'First [[alpha]]\nSecond line\nThird [[alpha]]', sha256: 'h-ref' },
+    ];
+    const plan = planNoteMove({ oldPath: 'notes/alpha.md', newPath: 'notes/gamma.md', files });
+    expect(plan.affectedLinks).toHaveLength(2);
+    expect(plan.affectedLinks[0].accepted).toBe(false);
+    expect(plan.affectedLinks[1].accepted).toBe(false);
+    // Accept only the third-line link explicitly.
+    plan.affectedLinks[1].accepted = true;
+
+    const { fs, store, getIndexRebuilt } = makeMockFs(files);
+    const partialFs: NoteTransactionFs = {
+      ...fs,
+      async removeFile() { throw new Error('Delete unsupported'); },
+    };
+    const result = await executeNoteMoveTransaction(plan, partialFs);
+    expect(result.status).toBe('partial');
+    expect(result.manualCopyPath).toBe('notes/alpha.md');
+    expect(store.get('notes/gamma.md')?.content).toBe('# Alpha');
+    expect(store.get('notes/ref.md')?.content).toBe('First [[alpha]]\nSecond line\nThird [[gamma]]');
     expect(getIndexRebuilt()).toBe(0);
   });
 });

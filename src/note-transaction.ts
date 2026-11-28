@@ -125,6 +125,8 @@ export function planNoteMoveTransaction(input: {
   };
 }
 
+export const planNoteMove = planNoteMoveTransaction;
+
 export interface NoteTransactionFs {
   readHash(path: string): Promise<string | null>;
   readContent(path: string): Promise<string | null>;
@@ -200,10 +202,27 @@ export async function executeNoteMoveTransaction(
       if (content === null) {
         throw new Error(`Unable to read ${sourcePath} during commit.`);
       }
-      let nextContent = content;
-      for (const edit of edits) {
-        nextContent = nextContent.replace(edit.originalLink, edit.proposedLink);
+      const lines = content.split('\n');
+      const sorted = [...edits].sort((a, b) => {
+        if (b.line !== a.line) return b.line - a.line;
+        const colA = Number(a.id.split(':').pop() ?? 0);
+        const colB = Number(b.line ? b.id.split(':').pop() ?? 0 : 0);
+        return colB - colA;
+      });
+      for (const edit of sorted) {
+        const lineIdx = edit.line - 1;
+        if (lineIdx >= 0 && lineIdx < lines.length && lines[lineIdx].includes(edit.originalLink)) {
+          const colRaw = Number(edit.id.split(':').pop());
+          const col = Number.isInteger(colRaw) && colRaw >= 0 && lines[lineIdx].slice(colRaw, colRaw + edit.originalLink.length) === edit.originalLink
+            ? colRaw
+            : lines[lineIdx].indexOf(edit.originalLink);
+          lines[lineIdx] = lines[lineIdx].slice(0, col) + edit.proposedLink + lines[lineIdx].slice(col + edit.originalLink.length);
+        } else {
+          const joined = lines.join('\n').replace(edit.originalLink, edit.proposedLink);
+          lines.splice(0, lines.length, ...joined.split('\n'));
+        }
       }
+      const nextContent = lines.join('\n');
       await fs.stageWrite(sourcePath, nextContent, edits[0].expectedSha256);
       updatedFiles.push(sourcePath);
     }
