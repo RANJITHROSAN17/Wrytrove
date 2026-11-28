@@ -149,4 +149,103 @@ export class ToolBroker {
   getActiveCount(): number {
     return this.active.size;
   }
+
+  isToolApproved(workspaceId: string, toolId: string): boolean {
+    return this.getWorkspaceTrust(workspaceId) === 'trusted'
+      && this.approvals.has(this.key(workspaceId, toolId));
+  }
+
+  listApprovedTools(workspaceId: string): { toolId: string; executablePath: string }[] {
+    if (this.getWorkspaceTrust(workspaceId) !== 'trusted') return [];
+    const prefix = `${workspaceId}::`;
+    const out: { toolId: string; executablePath: string }[] = [];
+    for (const [k, executablePath] of this.approvals.entries()) {
+      if (k.startsWith(prefix)) {
+        out.push({ toolId: k.slice(prefix.length), executablePath });
+      }
+    }
+    return out;
+  }
+
+  getWorkspaceActiveCount(workspaceId: string): number {
+    let count = 0;
+    for (const session of this.active.values()) {
+      if (session.workspaceId === workspaceId) count += 1;
+    }
+    return count;
+  }
+}
+
+export interface WorkspaceTrustDescriptor {
+  readonly workspaceId: string;
+  readonly label: string;
+  readonly trust: WorkspaceTrustState;
+  readonly approvedTools: number;
+  readonly activeTools: number;
+}
+
+/**
+ * Per-session workspace trust gate consumed by `Workbench`:
+ * - Every newly opened workspace root begins `untrusted` with external execution disabled.
+ * - Project configuration files can never escalate trust or approve commands.
+ * - Revoking trust or removing a root kills active processes and clears approvals immediately.
+ */
+export class WorkspaceTrustGate {
+  private roots = new Map<string, string>(); // workspaceId -> display label
+
+  constructor(readonly broker: ToolBroker = new ToolBroker()) {}
+
+  registerWorkspace(workspaceId: string, label: string): WorkspaceTrustState {
+    if (!this.roots.has(workspaceId)) {
+      this.roots.set(workspaceId, label);
+      this.broker.setWorkspaceTrust(workspaceId, 'untrusted');
+    } else {
+      this.roots.set(workspaceId, label);
+    }
+    return this.broker.getWorkspaceTrust(workspaceId);
+  }
+
+  unregisterWorkspace(workspaceId: string): number {
+    this.roots.delete(workspaceId);
+    const stopped = this.broker.revokeWorkspace(workspaceId);
+    this.broker.setWorkspaceTrust(workspaceId, 'untrusted');
+    return stopped;
+  }
+
+  clear(): number {
+    let totalStopped = 0;
+    for (const workspaceId of Array.from(this.roots.keys())) {
+      totalStopped += this.unregisterWorkspace(workspaceId);
+    }
+    return totalStopped;
+  }
+
+  getTrust(workspaceId: string): WorkspaceTrustState {
+    return this.broker.getWorkspaceTrust(workspaceId);
+  }
+
+  setTrust(workspaceId: string, state: WorkspaceTrustState, options?: { fromProjectConfig?: boolean }): WorkspaceTrustState {
+    if (options?.fromProjectConfig) {
+      throw new Error('Project configuration files cannot grant workspace trust.');
+    }
+    if (!this.roots.has(workspaceId)) {
+      throw new Error(`Unknown workspace root "${workspaceId}".`);
+    }
+    this.broker.setWorkspaceTrust(workspaceId, state);
+    return this.broker.getWorkspaceTrust(workspaceId);
+  }
+
+  canExecuteTool(workspaceId: string, toolId: string): boolean {
+    return this.broker.isToolApproved(workspaceId, toolId);
+  }
+
+  listRoots(): WorkspaceTrustDescriptor[] {
+    return Array.from(this.roots.entries()).map(([workspaceId, label]) => ({
+      workspaceId,
+      label,
+      trust: this.broker.getWorkspaceTrust(workspaceId),
+      approvedTools: this.broker.listApprovedTools(workspaceId).length,
+      activeTools: this.broker.getWorkspaceActiveCount(workspaceId),
+    }));
+  }
 }

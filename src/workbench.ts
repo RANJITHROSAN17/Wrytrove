@@ -17,6 +17,16 @@ import {
   type NoteMovePlan,
   type NoteTransactionFs,
 } from './note-transaction';
+import {
+  DEFAULT_TOOL_POLICY,
+  WorkspaceTrustGate,
+  type ActiveToolSession,
+  type BrokeredProcessHandle,
+  type ToolApprovalRequest,
+  type ToolResourcePolicy,
+  type WorkspaceTrustDescriptor,
+  type WorkspaceTrustState,
+} from './tool-broker';
 import { MAX_WORKSPACE_ROOTS, createWorkspaceEntry, listWorkspaceDirectory, readWorkspaceFile, pickWorkspace, rankWorkspaceFiles, searchWorkspace, walkWorkspace, validateNewEntryName, type DirectoryListing, type NewWorkspaceEntryKind, type SearchResult, type WalkProgress, type WorkspaceDirectory, type WorkspaceFile } from './workspace';
 
 import type { WorkbenchCommand } from './services/types';
@@ -73,6 +83,7 @@ export const COMMANDS: { label: string; action: string; shortcut?: string }[] = 
   { label: 'Open files', action: 'open', shortcut: 'Ctrl+O' },
   { label: 'Open folder', action: 'open-folder' },
   { label: 'Add folder to workspace', action: 'add-folder' },
+  { label: 'Manage workspace trust', action: 'workspace-trust' },
   { label: 'Quick open', action: 'quick-open', shortcut: 'Ctrl+P' },
   { label: 'Find in folder', action: 'find-files', shortcut: 'Ctrl+Shift+F' },
   { label: 'Go to line', action: 'goto-line', shortcut: 'Ctrl+G' },
@@ -149,6 +160,7 @@ export class Workbench {
     encodingByPath: Map<string, { encoding: ReturnType<typeof decodeFile>['encoding']; lineEnding: ReturnType<typeof decodeFile>['lineEnding'] }>;
   } | null = null;
   private movingNote = false;
+  private readonly trustGate = new WorkspaceTrustGate();
 
   constructor(private readonly host: WorkbenchHost) { this.bind(); }
 
@@ -156,6 +168,7 @@ export class Workbench {
     switch (name) {
       case 'open-folder': await this.openFolder(false); return true;
       case 'add-folder': await this.openFolder(true); return true;
+      case 'workspace-trust': this.showWorkspaceTrust(); return true;
       case 'find-files': this.showSearch(); return true;
       case 'quick-open': this.showQuickOpen(); return true;
       case 'goto-line': this.showGoto(); return true;
@@ -203,6 +216,62 @@ export class Workbench {
     $('#workspace-search-status').textContent = message;
   }
 
+  private workspaceTrustId(root: WorkspaceRootState): string {
+    return root.folder.kind === 'native'
+      ? `native:${comparablePath(root.folder.path)}`
+      : `browser:${root.id}:${root.folder.name}`;
+  }
+
+  /** Current trust state per open workspace root (always `untrusted` by default). */
+  listWorkspaceTrust(): WorkspaceTrustDescriptor[] {
+    return this.roots.map((root) => {
+      const workspaceId = this.workspaceTrustId(root);
+      return {
+        workspaceId,
+        label: this.rootLabel(root),
+        trust: this.trustGate.getTrust(workspaceId),
+        approvedTools: this.trustGate.broker.listApprovedTools(workspaceId).length,
+        activeTools: this.trustGate.broker.getWorkspaceActiveCount(workspaceId),
+      };
+    });
+  }
+
+  getRootTrustState(rootId: number): WorkspaceTrustState {
+    const root = this.roots.find((item) => item.id === rootId);
+    return root ? this.trustGate.getTrust(this.workspaceTrustId(root)) : 'untrusted';
+  }
+
+  /** Gate any external command execution workflow behind explicit root trust and tool approval. */
+  canExecuteExternalTool(rootId: number, toolId: string): boolean {
+    const root = this.roots.find((item) => item.id === rootId);
+    if (!root) return false;
+    return this.trustGate.canExecuteTool(this.workspaceTrustId(root), toolId);
+  }
+
+  approveExternalTool(rootId: number, req: Omit<ToolApprovalRequest, 'workspaceId'>): void {
+    const root = this.roots.find((item) => item.id === rootId);
+    if (!root) throw new Error('Workspace root is not open.');
+    this.trustGate.broker.approveTool({ ...req, workspaceId: this.workspaceTrustId(root) });
+  }
+
+  startBrokeredTool(input: {
+    rootId: number;
+    toolId: string;
+    sourceEnv: Readonly<Record<string, string | undefined>>;
+    policy?: Partial<ToolResourcePolicy>;
+    spawn: (executablePath: string, env: Record<string, string>, policy: ToolResourcePolicy) => BrokeredProcessHandle;
+  }): ActiveToolSession {
+    const root = this.roots.find((item) => item.id === input.rootId);
+    if (!root) throw new Error('Workspace root is not open.');
+    return this.trustGate.broker.startTool({
+      workspaceId: this.workspaceTrustId(root),
+      toolId: input.toolId,
+      sourceEnv: input.sourceEnv,
+      policy: input.policy,
+      spawn: input.spawn,
+    });
+  }
+
   private async openFolder(add: boolean): Promise<void> {
     if (add && this.roots.length >= MAX_WORKSPACE_ROOTS) { this.host.toast(`A workspace can contain up to ${MAX_WORKSPACE_ROOTS} folders.`); return; }
     const choice = await this.host.confirm(add ? 'Add a folder?' : 'Choose a folder?', add
@@ -223,6 +292,7 @@ export class Workbench {
       this.quickController?.abort(); this.quickGeneration++;
       const root: WorkspaceRootState = { id: ++this.rootSequence, folder: selected, listings: new Map(), expanded: new Set(), rootExpanded: true };
       this.roots.push(root);
+      this.trustGate.registerWorkspace(this.workspaceTrustId(root), this.rootLabel(root));
       this.host.onIndexChanged(true);
       const generation = ++this.folderGeneration;
       this.updateWorkspaceHeading();
@@ -237,6 +307,7 @@ export class Workbench {
       } catch (readError) {
         if (this.roots.includes(root)) {
           this.roots = this.roots.filter((item) => item !== root);
+          this.trustGate.unregisterWorkspace(this.workspaceTrustId(root));
           this.updateWorkspaceHeading();
           this.renderTree();
           this.host.onIndexChanged(true);
@@ -266,6 +337,7 @@ export class Workbench {
     this.invalidateWorkspaceSearch(''); this.quickController?.abort(); this.quickGeneration++;
     const hadRoots = this.roots.length > 0;
     this.folderGeneration++; this.roots = [];
+    this.trustGate.clear();
     if (hadRoots) this.host.onIndexChanged(true);
     this.updateWorkspaceHeading();
     $('#workspace-tree').replaceChildren(); $('#workspace-tree-status').textContent = '';
@@ -275,6 +347,7 @@ export class Workbench {
   private removeRoot(root: WorkspaceRootState): void {
     if (!this.roots.includes(root)) return;
     this.folderGeneration++; this.roots = this.roots.filter((item) => item !== root);
+    this.trustGate.unregisterWorkspace(this.workspaceTrustId(root));
     this.host.onIndexChanged(true);
     this.invalidateWorkspaceSearch('Workspace changed; run the search again.');
     this.quickController?.abort(); this.quickGeneration++;
@@ -351,7 +424,16 @@ export class Workbench {
       remove.title = `Remove ${this.rootLabel(root)} from workspace (does not delete files)`;
       remove.setAttribute('aria-label', `Remove folder ${this.rootLabel(root)} from workspace`);
       remove.addEventListener('click', () => this.removeRoot(root));
-      line.append(button, this.createInButton(root, root.folder, this.rootLabel(root)), remove); tree.append(line);
+      const trustState = this.trustGate.getTrust(this.workspaceTrustId(root));
+      const trustBadge = element('button', `workspace-trust-badge ${trustState}`);
+      trustBadge.type = 'button';
+      trustBadge.textContent = trustState === 'trusted' ? 'Trusted' : 'Untrusted';
+      trustBadge.setAttribute('aria-label', `Workspace trust for ${this.rootLabel(root)}: ${trustState}`);
+      trustBadge.title = trustState === 'trusted'
+        ? 'Trusted workspace: external tools still require explicit user approval. Click to manage.'
+        : 'Untrusted workspace: external command execution is disabled by default. Click to manage.';
+      trustBadge.addEventListener('click', () => this.showWorkspaceTrust());
+      line.append(button, trustBadge, this.createInButton(root, root.folder, this.rootLabel(root)), remove); tree.append(line);
       if (root.rootExpanded) addEntries(root, root.folder, 1);
     }
     const messages: string[] = [];
@@ -973,6 +1055,77 @@ export class Workbench {
     const root = this.roots.find((item) => item.folder.name === rootName);
     if (!root) return null;
     return this.findFile(root, relative);
+  }
+
+  private showWorkspaceTrust(): void {
+    this.renderWorkspaceTrust();
+    this.show('workspace-trust-dialog');
+  }
+
+  private renderWorkspaceTrust(): void {
+    const list = $('#workspace-trust-list');
+    const status = $('#workspace-trust-status');
+    list.replaceChildren();
+    if (!this.roots.length) {
+      status.textContent = 'No workspace folder is currently open. Any newly opened folder begins untrusted.';
+      return;
+    }
+    const envSummary = DEFAULT_TOOL_POLICY.allowedEnvKeys.join(', ');
+    status.textContent = `Sandbox defaults: allowed env [${envSummary}], network ${DEFAULT_TOOL_POLICY.allowNetwork ? 'enabled' : 'disabled'}.`;
+    for (const root of this.roots) {
+      const workspaceId = this.workspaceTrustId(root);
+      const trust = this.trustGate.getTrust(workspaceId);
+      const approved = this.trustGate.broker.listApprovedTools(workspaceId).length;
+      const active = this.trustGate.broker.getWorkspaceActiveCount(workspaceId);
+      const labelText = this.rootLabel(root);
+
+      const li = document.createElement('li');
+      const copy = document.createElement('div');
+      const strong = document.createElement('strong');
+      strong.textContent = `${labelText} · ${trust === 'trusted' ? 'Trusted' : 'Untrusted'}`;
+      const detail = document.createElement('small');
+      detail.textContent = trust === 'trusted'
+        ? `External tools allowed only after explicit approval (${approved} approved, ${active} active).`
+        : 'External command execution disabled by default.';
+      copy.append(strong, detail);
+
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = trust === 'trusted' ? 'Mark untrusted & revoke' : 'Trust folder…';
+      button.setAttribute('aria-label', `${trust === 'trusted' ? 'Mark untrusted and revoke' : 'Trust folder'} ${labelText}`);
+      button.addEventListener('click', () => { void this.toggleRootTrust(root); });
+      li.append(copy, button);
+      list.append(li);
+    }
+  }
+
+  private async toggleRootTrust(root: WorkspaceRootState): Promise<void> {
+    if (!this.roots.includes(root)) return;
+    const workspaceId = this.workspaceTrustId(root);
+    const labelText = this.rootLabel(root);
+    const current = this.trustGate.getTrust(workspaceId);
+    if (current === 'untrusted') {
+      const choice = await this.host.confirm(
+        `Trust folder “${labelText}”?`,
+        'Marking this workspace trusted permits explicitly user-approved external tools to run with a filtered environment (PATH, LANG, LC_ALL) and network disabled. Project configuration files can never approve commands automatically.',
+        [
+          { id: 'cancel', label: 'Keep untrusted' },
+          { id: 'trust', label: 'Trust folder', style: 'primary' },
+        ],
+        'WORKSPACE TRUST',
+      );
+      if (choice !== 'trust' || !this.roots.includes(root)) return;
+      this.trustGate.setTrust(workspaceId, 'trusted');
+      this.host.toast(`Trusted “${labelText}”. External commands still require explicit tool approval.`);
+    } else {
+      const stopped = this.trustGate.broker.revokeWorkspace(workspaceId);
+      this.trustGate.setTrust(workspaceId, 'untrusted');
+      this.host.toast(`Marked “${labelText}” untrusted${stopped ? ` and stopped ${stopped} active tool(s)` : ''}.`);
+    }
+    this.renderTree();
+    this.renderWorkspaceTrust();
+    const firstAction = document.querySelector<HTMLButtonElement>('#workspace-trust-list button');
+    firstAction?.focus();
   }
 
   /**

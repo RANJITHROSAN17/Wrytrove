@@ -654,6 +654,11 @@ button.ask-citation-badge.verified:hover { border-color: var(--accent-strong); b
 .move-note-edits li label { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
 .move-ambiguous-badge { margin-left: auto; font-size: 10px; font-weight: 600; color: var(--syntax-orange); border: 1px solid var(--syntax-orange); border-radius: 999px; padding: 1px 6px; }
 
+.workspace-trust-badge { flex: 0 0 auto; font-size: 10px; font-weight: 600; border-radius: 999px; padding: 1px 6px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); cursor: pointer; }
+.workspace-trust-badge.untrusted { border-color: var(--syntax-orange); color: var(--syntax-orange); }
+.workspace-trust-badge.trusted { border-color: var(--accent-strong); color: var(--accent-strong); }
+.workspace-trust-badge:hover { background: var(--hover); }
+
 html[dir="rtl"] .editor .cm-editor { direction: ltr; text-align: left; }
 
 /* Bounded large-file windows live outside the editor and its document state. */

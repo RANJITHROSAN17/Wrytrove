@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { filterEnvironment, ToolBroker } from '../src/tool-broker';
+import { filterEnvironment, ToolBroker, WorkspaceTrustGate } from '../src/tool-broker';
 
 describe('tool-broker capability sandbox', () => {
   it('never starts subprocesses in an untrusted workspace', () => {
@@ -63,5 +63,47 @@ describe('tool-broker capability sandbox', () => {
     expect(broker.revokeWorkspace('ws-1')).toBe(1);
     expect(killed).toBe(1);
     expect(broker.getActiveCount()).toBe(0);
+  });
+
+  it('keeps external tool execution disabled by default per workspace root in WorkspaceTrustGate', () => {
+    const gate = new WorkspaceTrustGate();
+    expect(gate.registerWorkspace('native:/notes', 'notes')).toBe('untrusted');
+    expect(gate.canExecuteTool('native:/notes', 'marksman')).toBe(false);
+    expect(gate.listRoots()).toEqual([
+      {
+        workspaceId: 'native:/notes',
+        label: 'notes',
+        trust: 'untrusted',
+        approvedTools: 0,
+        activeTools: 0,
+      },
+    ]);
+    expect(() =>
+      gate.setTrust('native:/notes', 'trusted', { fromProjectConfig: true }),
+    ).toThrow(/Project configuration files cannot grant workspace trust/u);
+
+    expect(gate.setTrust('native:/notes', 'trusted')).toBe('trusted');
+    gate.broker.approveTool({
+      workspaceId: 'native:/notes',
+      toolId: 'marksman',
+      executablePath: '/usr/bin/marksman',
+    });
+    expect(gate.canExecuteTool('native:/notes', 'marksman')).toBe(true);
+
+    let killed = 0;
+    const session = gate.broker.startTool({
+      workspaceId: 'native:/notes',
+      toolId: 'marksman',
+      sourceEnv: { PATH: '/usr/bin', SECRET_KEY: 'hidden' },
+      spawn: () => ({ pid: 99, kill: () => { killed += 1; } }),
+    });
+    expect(session.policy.allowNetwork).toBe(false);
+    expect(session.env).toEqual({ PATH: '/usr/bin' });
+    expect(gate.listRoots()[0]).toMatchObject({ trust: 'trusted', approvedTools: 1, activeTools: 1 });
+
+    expect(gate.unregisterWorkspace('native:/notes')).toBe(1);
+    expect(killed).toBe(1);
+    expect(gate.getTrust('native:/notes')).toBe('untrusted');
+    expect(gate.canExecuteTool('native:/notes', 'marksman')).toBe(false);
   });
 });
