@@ -178,7 +178,7 @@ function rulerExtension(column: number): Extension {
   });
 }
 
-export function createEditorState(text: string, settings: Settings, onUpdate: (update: ViewUpdate) => void, cursor = 0): EditorState {
+export function createEditorState(text: string, settings: Settings, onUpdate: (update: ViewUpdate) => void, cursor = 0, ariaLabel = 'Document text'): EditorState {
   const safeCursor = Math.max(0, Math.min(cursor, text.length));
   const spellcheck = settings.spellcheck ? 'true' : 'false';
   return EditorState.create({
@@ -204,7 +204,7 @@ export function createEditorState(text: string, settings: Settings, onUpdate: (u
       ])),
       keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, ...foldKeymap, ...completionKeymap, indentWithTab]),
       EditorView.updateListener.of(onUpdate),
-      EditorView.contentAttributes.of({ 'aria-label': 'Document text' }),
+      EditorView.contentAttributes.of({ 'aria-label': ariaLabel }),
     ],
   });
 }

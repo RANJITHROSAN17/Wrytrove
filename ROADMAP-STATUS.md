@@ -3,7 +3,7 @@
 Where the plan stands, what changed, and what still needs a decision. Days are counted from
 the day this file was written; adjust the dates to the actual merge day.
 
-> **Product direction (4 November 2026):** For the competitive audit, user-expectation research and the phased 0.5–1.0 upgrade plan, see [`docs/COMPETITIVE-AUDIT-AND-ROADMAP-2026-11.md`](docs/COMPETITIVE-AUDIT-AND-ROADMAP-2026-11.md). This file remains the status of the earlier 90-day repository/contributor plan.
+> **Product direction (28 November 2026):** For the competitive audit, user-expectation research and the phased 0.5–1.0 upgrade plan — including the `0.5.0` release and post-`0.5.0` Phase 1–3 shipments (`M-01`–`M-09`) — see [`docs/COMPETITIVE-AUDIT-AND-ROADMAP-2026-11.md`](docs/COMPETITIVE-AUDIT-AND-ROADMAP-2026-11.md) and [`CHANGELOG.md`](CHANGELOG.md). This file preserves the historical snapshot of the earlier 90-day repository/contributor plan.
 
 ## Day 1–30 — repository groundwork
 

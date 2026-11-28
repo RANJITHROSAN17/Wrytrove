@@ -1,6 +1,24 @@
 # Changelog
 
-## Unreleased — after 0.4.0
+## Unreleased — after 0.5.0
+
+### Side-by-side editing, search & export
+
+- Add **Split editor view** (`Ctrl+\`, toolbar toggle, or **View → Toggle split editor** / tab context menu **Open in split pane**): open two editable CodeMirror panes side by side showing either two different tabs or two scroll/cursor views of the same document with bidirectional edit sync (`src/tab-ops.ts`, `src/editor.ts`, `src/main.ts`).
+- Add **Print / Export HTML…** (`File → Print / Export HTML…` or command palette): locally renders an inert preview (Markdown prose or escaped plain source), supports browser/PDF printing via `#print-sheet` `@media print`, and exports standalone UTF-8 HTML files embedded with `default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';` and zero external links, images, or scripts (`src/export-document.ts`).
+- Upgrade **Find across tabs & folders** (`src/workspace.ts`, `src/workspace-replace.ts`): add **Open tabs**, **Saved files**, and **All** scopes, JavaScript regex matching, extension/filename filters, and a **Preview replace…** diff review across undoable open tabs and hash-checked saved workspace files.
+- Improve **Tab management & file compare** (`src/tab-ops.ts`): add middle-click tab close, drag-and-drop tab reordering, keyboard/right-click tab context menu (**Close**, **Close others**, **Close to the right**, **Move tab left/right**, **Copy file path**, **Compare with…**), and inline line-diff **Compare tabs or saved version…** (`src/main.ts`).
+
+### Security, architecture & trust hardening
+
+- Add **Workspace trust** per folder root (`src/workbench.ts`, `src/tool-broker.ts`, sidebar badge & command palette) so newly opened roots start untrusted and external tool execution stays gated until explicitly trusted.
+- Wire compile-time `__APP_VERSION__` (`src/vite-env.d.ts`, `vite.config.ts`, `vitest.config.ts`), `DocumentStore` lifecycle revisions (`src/services/document-store.ts`), folder `LeaseRegistry` tracking (`src/access-leases.ts`), `a11y-validation` cues, memoized word-stats/minimap caching, and `Prec.high(smartTypingExtension())` prose smart-quote precedence (`src/editor.ts`).
+
+## 0.5.0 — 2026-11-27
+
+- Ship the `0.5.0` release baseline with the encrypted recovery journal foundation (desktop AES-256-GCM DPAPI sealing, 3-way recovery conflict review, bounded large-file viewer up to 1 GiB), `Ask this document` cited local Q&A (`src/ask-document.ts`), reviewable note move/rename with `[[wikilink]]` previews (`src/note-transaction.ts`), customizable keybindings with protected navigation chords (`src/keybindings.ts`), `en`/`ta`/`ar` localization with RTL layout (`src/i18n.ts`), and automated performance/security/documentation gates.
+
+## Unreleased — post-0.4.0 archive (folded into 0.5.0)
 
 ### Release trust
 

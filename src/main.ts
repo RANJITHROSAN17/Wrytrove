@@ -1,5 +1,5 @@
 import './style.css';
-import { EditorState, Text } from '@codemirror/state';
+import { EditorState, Text, Transaction } from '@codemirror/state';
 import { EditorView, type ViewUpdate } from '@codemirror/view';
 import { isolateHistory, redo, selectAll, undo } from '@codemirror/commands';
 import { closeSearchPanel, findNext, findPrevious, openSearchPanel, replaceAll, replaceNext, SearchQuery, setSearchQuery } from '@codemirror/search';
@@ -44,9 +44,11 @@ import { MARKDOWN_SAMPLE, PYTHON_SAMPLE } from './samples';
 import { icon } from './icons';
 import { makeReviewTarget, reviewTargetIsCurrent, type ReviewTarget } from './change-review';
 import { readWorkspaceFile, type OpenSearchDocument, type WorkspaceFile } from './workspace';
-import { buildCompareSources, computeCompareView, moveTabStep, reorderTabs, tabsToCloseOthers, tabsToCloseRight, type CompareSourceOption } from './tab-ops';
+import { buildCompareSources, chooseSplitDocId, computeCompareView, moveTabStep, reorderTabs, tabsToCloseOthers, tabsToCloseRight, type CompareSourceOption } from './tab-ops';
 import { Workbench } from './workbench';
 import { MarkdownPreview } from './markdown-preview';
+import { ALLOWED_PREVIEW_TAGS, type PreviewNode } from './markdown-preview-contract';
+import { buildExportPlan, buildSelfContainedHtml, type ExportDocumentPlan } from './export-document';
 import { DictationEngine, LOCAL_SPEECH_ENDPOINTS, defaultDictationDependencies, joinDictatedText, normalizeChunkMs, normalizeSpeechLanguage, remapDictatedSpan, speechEndpoint, type DictationStatus } from './dictation';
 import { applyLineOperation, type LineOperation } from './line-ops';
 import { applySmartTypography, toggleBold, toggleBulletList, toggleHeading, toggleItalic, toggleInlineCode, toggleNumberedList, toggleQuote, toggleStrikethrough, toggleTaskList, wrapCodeBlock, wrapLink, type TextEdit } from './markdown-format';
@@ -207,6 +209,13 @@ class WrytroveApp {
   private tabMenuTrigger: HTMLElement | null = null;
   private draggedDocId: string | null = null;
   private compareSources: CompareSourceOption[] = [];
+  private splitOpen = false;
+  private splitDocId: string | null = null;
+  private splitView: EditorView | null = null;
+  private splitSyncing = false;
+  private splitLanguageSerial = 0;
+  private splitRenderedVersion = '';
+  private exportSourceDocId = '';
 
   constructor() {
     const loaded = loadSettings();
@@ -506,10 +515,18 @@ class WrytroveApp {
     if (update.docChanged) {
       doc.revision++;
       if (this.docStore.get(doc.id)) this.docStore.markModified(doc.id);
+      if (this.splitOpen && this.splitView && this.splitDocId === doc.id && !this.splitSyncing) {
+        this.splitSyncing = true;
+        try {
+          this.splitView.dispatch({ changes: update.changes, annotations: Transaction.addToHistory.of(false) });
+          this.splitRenderedVersion = `${doc.id}:${doc.revision}`;
+        } finally { this.splitSyncing = false; }
+      }
       if (!this.applyingDictation && (this.dictation?.getStatus() === 'listening' || this.dictation?.getStatus() === 'starting')) {
         this.remapDictatedRange(update);
       }
       this.renderFiles();
+      this.renderSplitHeader();
       this.renderDiskChange();
       this.updateStatus();
       this.updateMarkdownPreview();
@@ -2154,6 +2171,7 @@ class WrytroveApp {
   private renderAll(): void {
     if (!this.view) return;
     this.renderFiles(); this.renderDiskChange(); this.renderDraftReview(); this.updateStatus(); this.renderRecoveryStatus(); this.renderStorageWarning(); this.renderAiStatus(); this.updateMarkdownPreview();
+    if (this.splitOpen) this.syncSplitViewToDoc();
     this.refreshStats();
   }
 
@@ -2318,15 +2336,19 @@ class WrytroveApp {
   private applyEditorPreferences(): void {
     if (!this.view) return;
     applyEditorExtensions(this.view, this.settings);
+    if (this.splitView) applyEditorExtensions(this.splitView, this.settings);
     this.applyTypeface();
     this.applyFocusModes();
     this.drawMinimap();
   }
 
   private applyTypeface(): void {
-    const holder = $('#editor');
-    holder.classList.toggle('typeface-serif', this.settings.fontFamily === 'serif');
-    holder.classList.toggle('typeface-sans', this.settings.fontFamily === 'sans');
+    for (const selector of ['#editor', '#split-editor']) {
+      const holder = document.querySelector<HTMLElement>(selector);
+      if (!holder) continue;
+      holder.classList.toggle('typeface-serif', this.settings.fontFamily === 'serif');
+      holder.classList.toggle('typeface-sans', this.settings.fontFamily === 'sans');
+    }
   }
 
   private applySettings(): void {
@@ -2664,6 +2686,7 @@ class WrytroveApp {
       case 'open': await this.openFiles(); break;
       case 'save': await this.saveDoc(this.active); break;
       case 'save-as': await this.saveDoc(this.active, true); break;
+      case 'print-export': this.openExportDialog(); break;
       case 'close': await this.closeDoc(this.activeId); break;
       case 'undo': undo(this.view); this.view.focus(); break;
       case 'redo': redo(this.view); this.view.focus(); break;
@@ -2676,6 +2699,7 @@ class WrytroveApp {
       case 'move-tab-left': this.moveDoc(this.activeId, -1); break;
       case 'move-tab-right': this.moveDoc(this.activeId, 1); break;
       case 'sidebar': this.toggleSidebar(); break;
+      case 'toggle-split': this.toggleSplit(); break;
       case 'wrap': this.toggleWrap(); break;
       case 'preview-markdown': this.toggleMarkdownPreview(); break;
       case 'dictate': this.toggleDictation(); break;
@@ -2803,10 +2827,266 @@ class WrytroveApp {
         this.view?.focus();
         break;
       }
+      case 'open-split':
+        this.openSplit(targetId);
+        break;
       case 'compare':
         this.openCompareDialog(targetId);
         break;
     }
+  }
+
+  /* Split editor & print/export ----------------------------------------------------------- */
+
+  private toggleSplit(): void {
+    if (this.splitOpen) this.closeSplit();
+    else this.openSplit();
+  }
+
+  private openSplit(preferredDocId?: string): void {
+    const targetId = chooseSplitDocId(this.docs, this.activeId, preferredDocId ?? this.splitDocId);
+    if (!targetId) return;
+    this.splitDocId = targetId;
+    this.splitOpen = true;
+    $('#split-pane').hidden = false;
+    $('#editor-columns').classList.add('split-open');
+    $('#split-button').setAttribute('aria-pressed', 'true');
+    if (!this.splitView) {
+      const doc = this.docs.find((item) => item.id === targetId) || this.active;
+      const initialState = createEditorState(
+        doc.state.doc.toString(),
+        this.settings,
+        (update) => this.onSplitEditorUpdate(update),
+        doc.state.selection.main.head,
+        'Secondary document text',
+      );
+      this.splitView = new EditorView({ state: initialState, parent: $('#split-editor') });
+      this.splitRenderedVersion = `${doc.id}:${doc.revision}`;
+      applyEditorExtensions(this.splitView, this.settings);
+      this.applyTypeface();
+      void this.applySplitLanguage();
+    } else {
+      this.syncSplitViewToDoc(true);
+    }
+    this.renderSplitHeader();
+    this.view?.requestMeasure();
+    this.splitView.requestMeasure();
+  }
+
+  private closeSplit(): void {
+    if (!this.splitOpen) return;
+    this.splitOpen = false;
+    this.splitDocId = null;
+    this.splitRenderedVersion = '';
+    ++this.splitLanguageSerial;
+    this.splitView?.destroy();
+    this.splitView = null;
+    $('#split-pane').hidden = true;
+    $('#editor-columns').classList.remove('split-open');
+    $('#split-button').setAttribute('aria-pressed', 'false');
+    this.view?.requestMeasure();
+    this.view?.focus();
+  }
+
+  private onSplitEditorUpdate(update: ViewUpdate): void {
+    if (this.splitSyncing || !this.splitOpen || !this.splitView || !this.splitDocId) return;
+    const doc = this.docs.find((item) => item.id === this.splitDocId);
+    if (!doc) return;
+    if (doc.id === this.activeId) {
+      if (update.docChanged) {
+        this.splitSyncing = true;
+        try {
+          this.view.dispatch({ changes: update.changes });
+          this.splitRenderedVersion = `${doc.id}:${doc.revision}`;
+        } finally { this.splitSyncing = false; }
+      }
+      return;
+    }
+    doc.state = update.state;
+    if (update.docChanged) {
+      doc.revision++;
+      this.splitRenderedVersion = `${doc.id}:${doc.revision}`;
+      if (this.docStore.get(doc.id)) this.docStore.markModified(doc.id);
+      this.renderFiles();
+      this.renderSplitHeader();
+      this.scheduleRecovery();
+    }
+  }
+
+  private syncSplitViewToDoc(force = false): void {
+    if (!this.splitOpen || !this.splitView) return;
+    const targetId = chooseSplitDocId(this.docs, this.activeId, this.splitDocId);
+    if (!targetId) { this.closeSplit(); return; }
+    const doc = this.docs.find((item) => item.id === targetId);
+    if (!doc) { this.closeSplit(); return; }
+    const switched = this.splitDocId !== doc.id;
+    this.splitDocId = doc.id;
+    const nextVersion = `${doc.id}:${doc.revision}`;
+    if (force || switched || this.splitRenderedVersion !== nextVersion) {
+      const cursor = switched
+        ? doc.state.selection.main.head
+        : Math.min(this.splitView.state.selection.main.head, doc.state.doc.length);
+      this.splitSyncing = true;
+      try {
+        this.splitView.setState(createEditorState(
+          doc.state.doc.toString(),
+          this.settings,
+          (update) => this.onSplitEditorUpdate(update),
+          cursor,
+          'Secondary document text',
+        ));
+        this.splitRenderedVersion = nextVersion;
+        applyEditorExtensions(this.splitView, this.settings);
+        this.applyTypeface();
+      } finally { this.splitSyncing = false; }
+      void this.applySplitLanguage();
+    }
+    this.renderSplitHeader();
+  }
+
+  private renderSplitHeader(): void {
+    if (!this.splitOpen) return;
+    const select = $<HTMLSelectElement>('#split-doc-select');
+    select.replaceChildren();
+    for (const doc of this.docs) {
+      const option = el('option');
+      option.value = doc.id;
+      option.textContent = `${this.dirty(doc) ? '● ' : ''}${doc.name}`;
+      select.append(option);
+    }
+    if (this.splitDocId && this.docs.some((doc) => doc.id === this.splitDocId)) {
+      select.value = this.splitDocId;
+    }
+    const splitDoc = this.docs.find((doc) => doc.id === this.splitDocId) || null;
+    $('#split-dirty').hidden = !splitDoc || !this.dirty(splitDoc);
+  }
+
+  private async applySplitLanguage(): Promise<void> {
+    if (!this.splitView || !this.splitDocId) return;
+    const doc = this.docs.find((item) => item.id === this.splitDocId);
+    if (!doc) return;
+    const serial = ++this.splitLanguageSerial;
+    const description = findLanguage(doc.name, doc.override);
+    try {
+      const support = description ? await description.load() : [];
+      if (!this.splitView || serial !== this.splitLanguageSerial || doc.id !== this.splitDocId) return;
+      this.splitView.dispatch({ effects: languageCompartment.reconfigure(support) });
+    } catch { /* Keep plain text if syntax highlighting cannot load for secondary pane. */ }
+  }
+
+  private openExportDialog(): void {
+    const doc = this.active;
+    this.exportSourceDocId = doc.id;
+    const markdownCheck = $<HTMLInputElement>('#export-as-markdown');
+    markdownCheck.checked = isMarkdownName(doc.name);
+    $('#export-status').textContent = '';
+    this.renderExportDialog();
+    this.showDialog('export-dialog');
+    $<HTMLButtonElement>('#export-print-btn').focus();
+  }
+
+  private currentExportPlan(): ExportDocumentPlan {
+    const doc = this.docs.find((item) => item.id === this.exportSourceDocId) || this.active;
+    const markdown = $<HTMLInputElement>('#export-as-markdown').checked;
+    return buildExportPlan({
+      name: doc.name,
+      text: doc.state.doc.toString(),
+      markdown,
+    });
+  }
+
+  private renderExportDialog(): void {
+    const plan = this.currentExportPlan();
+    $('#export-meta').textContent = `${plan.title} · ${plan.stats.lines} line(s) · ${plan.stats.words} word(s)`;
+    const notice = $('#export-notice');
+    if (plan.fallbackNotice) {
+      notice.textContent = `${plan.fallbackNotice} Showing plain preformatted source instead.`;
+      notice.hidden = false;
+    } else {
+      notice.textContent = '';
+      notice.hidden = true;
+    }
+    const preview = $('#export-preview');
+    this.populateExportBody(preview, plan);
+  }
+
+  private populateExportBody(container: HTMLElement, plan: ExportDocumentPlan): void {
+    container.replaceChildren();
+    if (plan.nodes) {
+      this.appendSafePreviewNodes(container, plan.nodes);
+      return;
+    }
+    const pre = el('pre');
+    pre.textContent = plan.plainText;
+    container.append(pre);
+  }
+
+  private appendSafePreviewNodes(parent: HTMLElement, nodes: readonly PreviewNode[]): void {
+    const allowed = new Set<string>(ALLOWED_PREVIEW_TAGS);
+    for (const node of nodes) {
+      if (node.type === 'text') {
+        parent.append(document.createTextNode(node.text));
+        continue;
+      }
+      if (!allowed.has(node.tag) || !Array.isArray(node.children)) continue;
+      const element = document.createElement(node.tag);
+      if (node.kind === 'link' && node.tag === 'span') {
+        element.className = 'markdown-link';
+        element.title = 'Links are inactive in exported preview';
+      } else if (node.kind === 'image' && node.tag === 'span') {
+        element.className = 'markdown-image';
+      }
+      if (
+        node.tag === 'ol'
+        && Number.isInteger(node.start)
+        && (node.start as number) >= 0
+        && (node.start as number) <= 999_999_999
+      ) {
+        element.setAttribute('start', String(node.start));
+      }
+      if (node.tag !== 'br' && node.tag !== 'hr') {
+        this.appendSafePreviewNodes(element, node.children);
+      }
+      parent.append(element);
+    }
+  }
+
+  private async exportHtmlFile(): Promise<void> {
+    const doc = this.docs.find((item) => item.id === this.exportSourceDocId) || this.active;
+    const markdown = $<HTMLInputElement>('#export-as-markdown').checked;
+    const plan = buildExportPlan({ name: doc.name, text: doc.state.doc.toString(), markdown });
+    const target = await chooseSaveTarget(plan.filename);
+    if (!target) return;
+    const html = buildSelfContainedHtml({ name: doc.name, text: doc.state.doc.toString(), markdown });
+    const bytes = new TextEncoder().encode(html);
+    try {
+      await writeTo(target.ref, bytes, target.name, null);
+      const status = target.ref.kind === 'download'
+        ? `Exported ${target.name} via browser download.`
+        : `Exported self-contained HTML to ${target.name}.`;
+      $('#export-status').textContent = status;
+      this.toast(status);
+    } catch (error) {
+      $('#export-status').textContent = `Could not export HTML: ${this.errorText(error)}`;
+    }
+  }
+
+  private printDocument(): void {
+    const plan = this.currentExportPlan();
+    const sheet = $('#print-sheet');
+    sheet.replaceChildren();
+    const header = el('header', 'print-header');
+    const title = document.createElement('h1');
+    title.textContent = plan.title;
+    const meta = document.createElement('p');
+    meta.textContent = `${plan.stats.lines} line(s) · ${plan.stats.words} word(s) · Printed from Wrytrove`;
+    header.append(title, meta);
+    const body = el('article', plan.nodes ? 'markdown-content' : 'print-source');
+    this.populateExportBody(body, plan);
+    sheet.append(header, body);
+    const dialog = $<HTMLDialogElement>('#export-dialog');
+    if (dialog.open) dialog.close();
+    window.print();
   }
 
   private openCompareDialog(preferredDocId?: string): void {
@@ -3410,11 +3690,26 @@ class WrytroveApp {
       this.renderCompareView();
     });
     $('#compare-dialog').addEventListener('close', () => this.view?.focus());
+    $('#split-doc-select').addEventListener('change', (event) => {
+      const value = (event.target as HTMLSelectElement).value;
+      if (!value) return;
+      this.splitDocId = value;
+      this.syncSplitViewToDoc(true);
+      this.splitView?.focus();
+    });
+    $('#export-as-markdown').addEventListener('change', () => this.renderExportDialog());
+    $('#export-html-btn').addEventListener('click', () => { void this.exportHtmlFile(); });
+    $('#export-print-btn').addEventListener('click', () => this.printDocument());
+    $('#export-dialog').addEventListener('close', () => this.view?.focus());
+    window.addEventListener('afterprint', () => {
+      const sheet = document.getElementById('print-sheet');
+      sheet?.replaceChildren();
+    });
 
     $('#language').addEventListener('change', (event) => {
       const value = (event.target as HTMLSelectElement).value;
       this.active.override = value === '__auto__' ? null : value;
-      this.updateStatus(); void this.applyLanguage(); this.scheduleRecovery(); this.view.focus();
+      this.updateStatus(); void this.applyLanguage(); if (this.splitOpen && this.splitDocId === this.activeId) void this.applySplitLanguage(); this.scheduleRecovery(); this.view.focus();
     });
     $('#encoding').addEventListener('change', (event) => {
       this.active.encoding = (event.target as HTMLSelectElement).value as TextEncoding;
@@ -3747,6 +4042,9 @@ class WrytroveApp {
     }
     if (event.key === 'F3' && this.findOpen) { event.preventDefault(); event.shiftKey ? findPrevious(this.view) : findNext(this.view); return; }
     if (event.altKey && !mod && key === 'z') { event.preventDefault(); this.toggleWrap(); return; }
+    if (mod && !event.shiftKey && !event.altKey && (event.key === '\\' || event.code === 'Backslash')) {
+      event.preventDefault(); event.stopPropagation(); this.toggleSplit(); return;
+    }
     if (!mod || event.altKey) return;
     const resolution = resolveEditorShortcut(
       {

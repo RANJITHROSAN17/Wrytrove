@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildCompareSources, computeCompareView, moveTabStep, reorderTabs, tabsToCloseOthers, tabsToCloseRight } from '../src/tab-ops';
+import { buildCompareSources, chooseSplitDocId, computeCompareView, moveTabStep, reorderTabs, tabsToCloseOthers, tabsToCloseRight } from '../src/tab-ops';
 
 describe('tab management and compare helpers', () => {
   const docs = [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }];
@@ -27,5 +27,13 @@ describe('tab management and compare helpers', () => {
     const compared = computeCompareView(sources[1].text, sources[0].text);
     expect(compared.identical).toBe(false);
     expect(compared.summary).toEqual({ addedLines: 1, removedLines: 1, unchangedLines: 1 });
+  });
+
+  it('picks sensible split pane targets across multi-tab and single-tab workspaces', () => {
+    expect(chooseSplitDocId(docs, 'a')).toBe('b');
+    expect(chooseSplitDocId(docs, 'd')).toBe('a');
+    expect(chooseSplitDocId(docs, 'a', 'c')).toBe('c');
+    expect(chooseSplitDocId([{ id: 'solo' }], 'solo')).toBe('solo');
+    expect(chooseSplitDocId([], 'none')).toBeNull();
   });
 });
