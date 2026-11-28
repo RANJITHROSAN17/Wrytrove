@@ -734,3 +734,8 @@ html[dir="rtl"] .editor .cm-editor { direction: ltr; text-align: left; }
   #print-sheet table { border-collapse: collapse; width: 100%; }
   #print-sheet th, #print-sheet td { border: 1px solid #cbd2df; padding: 4px 8px; text-align: left; }
 }
+
+.ai-ask-controls { display: grid; gap: 6px; margin-bottom: 8px; }
+.ai-ask-arena-fields { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 6px; margin-bottom: 8px; background: var(--surface); }
+.ask-scope-preview { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--surface); font-size: 11px; color: var(--muted); }
+.ask-scope-preview ul { margin: 0; padding-left: 16px; display: grid; gap: 3px; }

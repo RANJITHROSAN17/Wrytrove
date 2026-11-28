@@ -747,3 +747,27 @@ test('print and HTML export dialog previews safely with external resources disab
   await expect(page.locator('#export-dialog')).not.toHaveAttribute('open', '');
   await expect(page.locator('#editor .cm-content')).toBeFocused();
 });
+
+test('Ask your notes previews workspace scope and cloud provider cost details without sending', async ({ page }) => {
+  await freshProject(page);
+  await openFolder(page);
+  await page.locator('.ai-top-button[data-action="ai"]').click();
+  await expect(page.locator('#assistant-panel')).toBeVisible();
+
+  await page.locator('#ai-ask-scope').selectOption('workspace');
+  await page.locator('#ai-ask-provider').selectOption('arena');
+  await expect(page.locator('#ai-ask-arena-fields')).toBeVisible();
+  await page.locator('#ai-ask-question').fill('Where is the needle in docs?');
+
+  await page.locator('#ai-ask-preview-btn').click();
+  await expect(page.locator('#ai-ask-scope-preview')).toBeVisible();
+  await expect(page.locator('#ai-ask-scope-list')).toContainText('Workspace notes');
+  await expect(page.locator('#ai-ask-scope-list')).toContainText('https://api.arena.ai/v1/chat/completions');
+  await expect(page.locator('#ai-ask-scope-list')).toContainText('UTF-8 bytes');
+  await expect(page.locator('#ai-ask-scope-list')).toContainText('demo-project/docs/readme.md');
+  await expect(page.locator('#ai-ask-status')).toContainText('Nothing was sent');
+
+  await page.locator('#ai-ask-provider').selectOption('ollama');
+  await expect(page.locator('#ai-ask-arena-fields')).toBeHidden();
+  await expect(page.locator('#ai-ask-scope-preview')).toBeHidden();
+});
