@@ -49,6 +49,20 @@ export class DocumentStore {
     return updated;
   }
 
+  /** Advance revision and mark dirty without forcing a full-document string allocation per keystroke. */
+  markModified(id: string): ManagedDocument {
+    const existing = this.docs.get(id);
+    if (!existing) throw new Error(`Document not found: ${id}`);
+    const updated: ManagedDocument = {
+      ...existing,
+      revision: existing.revision + 1,
+      dirty: true,
+    };
+    this.docs.set(id, updated);
+    this.emit(updated);
+    return updated;
+  }
+
   canSave(id: string, expectedRevision: number, diskHash: string | null): SaveConflictDecision {
     const existing = this.docs.get(id);
     if (!existing) return { allowed: false, reason: 'not-found' };
@@ -59,12 +73,13 @@ export class DocumentStore {
     return { allowed: true, reason: 'ok' };
   }
 
-  markSaved(id: string, savedRevision: number, newHash: string): ManagedDocument {
+  markSaved(id: string, savedRevision: number, newHash: string, newPath?: string | null): ManagedDocument {
     const existing = this.docs.get(id);
     if (!existing) throw new Error(`Document not found: ${id}`);
     const dirty = existing.revision !== savedRevision;
     const updated: ManagedDocument = {
       ...existing,
+      path: newPath === undefined ? existing.path : newPath,
       dirty,
       baseHash: newHash,
     };

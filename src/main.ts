@@ -36,7 +36,10 @@ import { nativeJournalKeyProvider } from './journal-key';
 import { clearAllDrafts, commitDraft, deleteDraftsFor, readRecoveryDrafts, updateDraftCursor } from './recovery-journal-store';
 import { decideRestore, planRecoveryReview } from './recovery-review';
 import { buildAccessRows, comparablePath, pathInside, type AccessRow, type PanelFolder } from './access-panel';
+import { LeaseRegistry } from './access-leases';
 import { isAccessRevokedError, listRevokedFolders, restoreFolderAccess, revokeFolderAccess } from './access-revocation';
+import { formatLiveAnnouncement, getNonColorStateCue } from './a11y-validation';
+import { DocumentStore } from './services/document-store';
 import { MARKDOWN_SAMPLE, PYTHON_SAMPLE } from './samples';
 import { icon } from './icons';
 import { makeReviewTarget, reviewTargetIsCurrent, type ReviewTarget } from './change-review';
@@ -52,7 +55,7 @@ import { extractOutline, headingAt, isMarkdownName, rankHeadings, type Heading }
 import { collectTags, extractWikiLinks, resolveWikiTarget } from './notes';
 import { INDEXABLE_EXTENSIONS, MAX_INDEX_FILE_BYTES, NoteIndex } from './note-index';
 import { CoalescingQueue, resolveSavedNote, type SavedNoteTarget } from './note-index-update';
-import { buildMinimapBars, minimapAvailable, viewportFraction } from './minimap';
+import { buildMinimapBars, minimapAvailable, viewportFraction, type MinimapBar } from './minimap';
 import { computeTypewriterScrollTop, focusAnnouncement, focusClassList, focusLabel, isAnyFocusActive, FOCUS_CLASSES, type FocusSettings } from './focus-mode';
 import { DEFAULT_CAPTURE_SNIPPET, DEFAULT_CAPTURE_SUFFIX, DEFAULT_DAILY_TEMPLATE, MAX_CAPTURE_CHARS, expandDailyTemplate, humanDate, isoTime, dailyNotePath, isSafeRelativePath } from './daily';
 
@@ -190,6 +193,11 @@ class WrytroveApp {
   private notesOpen = false;
   private notesTab: 'outline' | 'tags' | 'links' = 'outline';
   private minimapCanvas: HTMLCanvasElement | null = null;
+  private minimapCache: { key: string; bars: MinimapBar[] } | null = null;
+  private lastStatsKey = '';
+  private readonly docStore = new DocumentStore();
+  private readonly leaseRegistry = new LeaseRegistry();
+  private readonly folderLeaseIds = new Map<string, string>();
   private typewriterRaf = 0;
   private captureInFlight = false;
   private noteSubmitInFlight = false;
@@ -330,7 +338,7 @@ class WrytroveApp {
     const state = createEditorState(text, this.settings, (update) => this.onEditorUpdate(update), options.cursor || 0);
     const encoding = options.encoding || 'UTF-8';
     const lineEnding = options.lineEnding || 'LF';
-    return {
+    const doc: Doc = {
       id: options.id || uuid(), name, ref: options.ref || null, displayPath: options.displayPath || null, state,
       savedDoc: typeof options.savedText === 'string' ? Text.of(options.savedText.split('\n')) : state.doc,
       encoding, savedEncoding: options.savedEncoding || encoding,
@@ -339,6 +347,11 @@ class WrytroveApp {
       override: options.override || null, sample: !!options.sample, saving: false, revision: 0,
       journalSeq: -1, journalKey: null, journalCursor: null,
     };
+    this.docStore.open({ id: doc.id, path: refPath(doc.ref), content: text, baseHash: doc.hash });
+    if (typeof options.savedText === 'string' && options.savedText !== text) {
+      this.docStore.markModified(doc.id);
+    }
+    return doc;
   }
 
   private async ensureJournalKey(): Promise<JournalKeyRing | null> {
@@ -397,6 +410,9 @@ class WrytroveApp {
         doc.mixedLineEndings = decoded.mixedLineEndings;
         doc.hash = hash;
         this.redactedIds.delete(doc.id);
+        this.docStore.open({ id: doc.id, path: refPath(doc.ref), content: decoded.text, baseHash: hash });
+        if (this.lastStatsKey.startsWith(`${doc.id}:`)) this.lastStatsKey = '';
+        if (this.minimapCache?.key.startsWith(`${doc.id}:`)) this.minimapCache = null;
       } catch {
         // Keep the local snapshot. A later save checks for external changes or a missing file.
         this.toast(`Could not refresh ${doc.name} from disk. Showing the local recovery copy.`);
@@ -410,6 +426,7 @@ class WrytroveApp {
     doc.state = update.state;
     if (update.docChanged) {
       doc.revision++;
+      if (this.docStore.get(doc.id)) this.docStore.markModified(doc.id);
       if (!this.applyingDictation && (this.dictation?.getStatus() === 'listening' || this.dictation?.getStatus() === 'starting')) {
         this.remapDictatedRange(update);
       }
@@ -668,6 +685,9 @@ class WrytroveApp {
       doc.mixedLineEndings = decoded.mixedLineEndings;
       doc.ref = file.ref;
       doc.hash = hash; doc.revision++;
+      this.docStore.open({ id: doc.id, path: refPath(doc.ref), content: decoded.text, baseHash: hash });
+      if (this.lastStatsKey.startsWith(`${doc.id}:`)) this.lastStatsKey = '';
+      if (this.minimapCache?.key.startsWith(`${doc.id}:`)) this.minimapCache = null;
       this.diskChecks.delete(doc.id);
       this.cancelAi(); this.view.setState(doc.state); this.applyEditorPreferences();
       if (this.findOpen) { openSearchPanel(this.view); this.updateSearchQuery(); }
@@ -799,7 +819,11 @@ class WrytroveApp {
     this.docs.push(doc);
     // Switch while the old document still exists: update listeners must never target a different tab.
     this.switchDoc(doc.id);
-    if (empty) { this.docs.splice(this.docs.indexOf(empty), 1); this.renderAll(); this.scheduleRecovery(); }
+    if (empty) {
+      this.docs.splice(this.docs.indexOf(empty), 1);
+      this.docStore.close(empty.id);
+      this.renderFiles();
+    }
     if (file.ref.kind === 'native') this.recordRecent(file.ref.path);
     if (decoded.mixedLineEndings) this.toast(`Mixed line endings detected in ${file.name}. Saving will normalize them to ${decoded.lineEnding}.`);
   }
@@ -888,6 +912,7 @@ class WrytroveApp {
       let target = !saveAs && doc.ref && doc.ref.kind !== 'download' ? { name: doc.name, ref: doc.ref } : await chooseSaveTarget(doc.name.startsWith('Untitled') ? 'Untitled.txt' : doc.name);
       if (!target) return false;
       const textAtSave = doc.state.doc;
+      const storeRevisionAtSave = this.docStore.get(doc.id)?.revision ?? 1;
       const encodingAtSave = doc.encoding, endingAtSave = doc.lineEnding;
       const bytes = encodeFile(textAtSave.toString(), encodingAtSave, endingAtSave);
       let sameTarget = await this.sameRef(doc.ref, target.ref);
@@ -921,6 +946,10 @@ class WrytroveApp {
       if (outcome.nativeMetadata) this.reportNativeSaveMetadata(target.name, outcome.nativeMetadata);
       if (!sameTarget) doc.displayPath = null;
       doc.ref = target.ref; doc.name = target.name; doc.hash = outcome.digest; doc.sample = false;
+      if (this.docStore.get(doc.id)) {
+        const decision = this.docStore.canSave(doc.id, storeRevisionAtSave, sameTarget ? doc.hash : null);
+        this.docStore.markSaved(doc.id, decision.allowed ? storeRevisionAtSave : storeRevisionAtSave, outcome.digest, refPath(target.ref));
+      }
       this.diskChecks.delete(doc.id); ++this.diskCheckSerial;
       if (target.ref.kind === 'native') this.recordRecent(target.ref.path);
       doc.savedDoc = textAtSave; doc.savedEncoding = encodingAtSave; doc.savedLineEnding = endingAtSave; doc.mixedLineEndings = false;
@@ -984,7 +1013,9 @@ class WrytroveApp {
   private async closeDoc(id: string): Promise<void> {
     const doc = this.docs.find((item) => item.id === id); if (!doc || !(await this.confirmClose(doc))) return;
     const index = this.docs.indexOf(doc); const wasActive = doc.id === this.activeId;
-    this.docs.splice(index, 1); this.diskChecks.delete(doc.id); ++this.diskCheckSerial;
+    this.docs.splice(index, 1); this.docStore.close(doc.id); this.diskChecks.delete(doc.id); ++this.diskCheckSerial;
+    if (this.lastStatsKey.startsWith(`${doc.id}:`)) this.lastStatsKey = '';
+    if (this.minimapCache?.key.startsWith(`${doc.id}:`)) this.minimapCache = null;
     if (!this.docs.length) this.docs.push(this.makeDoc('Untitled'));
     if (wasActive) {
       // switchDoc needs a valid old active document while clearing ghost.
@@ -1018,6 +1049,7 @@ class WrytroveApp {
     tabs.replaceChildren(); list.replaceChildren();
     const nameCounts = new Map<string, number>(), labelCounts = new Map<string, number>();
     for (const doc of this.docs) nameCounts.set(doc.name.toLowerCase(), (nameCounts.get(doc.name.toLowerCase()) || 0) + 1);
+    const dirtyCue = getNonColorStateCue('dirty');
     for (const doc of this.docs) {
       const fullPath = refPath(doc.ref) || doc.displayPath;
       const parent = fullPath?.match(/^(.*)[\\/][^\\/]+$/u)?.[1] || (doc.sample ? 'example' : 'unsaved');
@@ -1038,7 +1070,7 @@ class WrytroveApp {
         dot.setAttribute('aria-hidden', 'true');
         tab.append(dot);
         const sr = el('span', 'sr-only');
-        sr.textContent = ', unsaved changes';
+        sr.textContent = `, ${dirtyCue.ariaLabelSuffix}`;
         tab.append(sr);
       }
       const close = el('button', 'tab-close'); close.type = 'button'; setIcon(close, 'close', 13); close.setAttribute('aria-label', `Close ${doc.name}`); close.title = `Close ${doc.name}`;
@@ -1065,7 +1097,7 @@ class WrytroveApp {
       if (dirty) {
         const state = el('span', 'file-list-state'); state.textContent = 'MODIFIED'; state.setAttribute('aria-hidden', 'true'); item.append(state);
         const dot = el('span', 'dirty-dot'); dot.title = 'Unsaved changes'; dot.setAttribute('aria-hidden', 'true'); item.append(dot);
-        const sr = el('span', 'sr-only'); sr.textContent = ', unsaved changes'; item.append(sr);
+        const sr = el('span', 'sr-only'); sr.textContent = `, ${dirtyCue.ariaLabelSuffix}`; item.append(sr);
       }
       else if (doc.sample) { const tag = el('span', 'file-list-state'); tag.textContent = 'SAMPLE'; item.append(tag); }
       item.addEventListener('click', () => this.switchDoc(doc.id)); list.append(item);
@@ -1100,19 +1132,25 @@ class WrytroveApp {
   private refreshStats(): void {
     if (!this.view || !this.activeId) return;
     const doc = this.active;
-    const text = doc.state.doc.toString();
-    this.stats = countTextStats(text);
-    $('#word-count').textContent = `${this.stats.words.toLocaleString()} ${this.stats.words === 1 ? 'word' : 'words'}`;
-    const read = this.stats.readingMinutes ? ` · ${this.stats.readingMinutes} min read` : '';
-    $('#read-stats').textContent = isLargeDocument(text.length)
-      ? `${this.stats.characters.toLocaleString()} characters`
-      : `${this.stats.characters.toLocaleString()} characters${read}`;
-    $('#word-count').title = describeStats(this.stats);
-    $('#read-stats').title = `${this.stats.paragraphs.toLocaleString()} paragraph(s) · ${this.stats.lines.toLocaleString()} line(s)`;
-    this.goalTracker.record(doc.id, this.stats.words);
-    this.renderGoal();
-    this.refreshOutline(text);
-    this.renderNotesPanel();
+    const statsKey = `${doc.id}:${doc.revision}`;
+    if (statsKey !== this.lastStatsKey) {
+      this.lastStatsKey = statsKey;
+      const text = doc.state.doc.toString();
+      this.stats = countTextStats(text);
+      $('#word-count').textContent = `${this.stats.words.toLocaleString()} ${this.stats.words === 1 ? 'word' : 'words'}`;
+      const read = this.stats.readingMinutes ? ` · ${this.stats.readingMinutes} min read` : '';
+      $('#read-stats').textContent = isLargeDocument(text.length)
+        ? `${this.stats.characters.toLocaleString()} characters`
+        : `${this.stats.characters.toLocaleString()} characters${read}`;
+      $('#word-count').title = describeStats(this.stats);
+      $('#read-stats').title = `${this.stats.paragraphs.toLocaleString()} paragraph(s) · ${this.stats.lines.toLocaleString()} line(s)`;
+      this.goalTracker.record(doc.id, this.stats.words);
+      this.renderGoal();
+      this.refreshOutline(text);
+      this.renderNotesPanel();
+    } else if (this.notesOpen && this.notesTab === 'outline') {
+      this.renderOutline();
+    }
     this.drawMinimap();
   }
 
@@ -1476,7 +1514,7 @@ class WrytroveApp {
     $('#setting-focus-scope').textContent = `Scope: ${focus.scope}`;
     if (this.view) applyFocus(this.view, focus);
     this.scheduleTypewriterScroll();
-    if (announce) $('#focus-status').textContent = focusAnnouncement(focus);
+    if (announce) $('#focus-status').textContent = formatLiveAnnouncement('info', focusAnnouncement(focus)).message;
   }
 
   private toggleFocus(part: keyof FocusSettings): void {
@@ -1517,10 +1555,11 @@ class WrytroveApp {
     const holder = $('#minimap');
     const canvas = this.minimapCanvas ?? ($('#minimap-canvas') as HTMLCanvasElement);
     this.minimapCanvas = canvas;
-    if (!this.view || !this.active) { holder.hidden = true; return; }
-    const text = this.active.state.doc.toString();
-    holder.hidden = !minimapAvailable(text.length, this.settings.minimap);
-    if (holder.hidden) return;
+    if (!this.view || !this.active || !minimapAvailable(this.active.state.doc.length, this.settings.minimap)) {
+      holder.hidden = true;
+      return;
+    }
+    holder.hidden = false;
     const context = canvas.getContext('2d');
     if (!context) return;
     const ratio = Math.min(2, window.devicePixelRatio || 1);
@@ -1531,7 +1570,15 @@ class WrytroveApp {
     context.clearRect(0, 0, holder.clientWidth, height);
     const color = getComputedStyle(document.documentElement).getPropertyValue('--dim').trim() || '#888';
     const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent-strong').trim() || '#aaa';
-    const bars = buildMinimapBars(text, Math.min(240, Math.max(40, Math.floor(height / 3))));
+    const barCount = Math.min(240, Math.max(40, Math.floor(height / 3)));
+    const cacheKey = `${this.active.id}:${this.active.revision}:${barCount}`;
+    let bars: MinimapBar[];
+    if (this.minimapCache?.key === cacheKey) {
+      bars = this.minimapCache.bars;
+    } else {
+      bars = buildMinimapBars(this.active.state.doc.toString(), barCount);
+      this.minimapCache = { key: cacheKey, bars };
+    }
     const barHeight = Math.max(1, height / Math.max(1, bars.length) - 1);
     context.fillStyle = color;
     context.globalAlpha = 0.55;
@@ -2375,9 +2422,32 @@ class WrytroveApp {
         openDocuments: openPaths.filter((path) => pathInside(folder.path, path)).length,
       });
     }
+    this.syncFolderLeases(folders, revoked);
     const rows = buildAccessRows(folders, revoked);
     list.replaceChildren(...rows.map((row) => this.accessLeaseItem(row)));
     if (!rows.length) status.textContent = 'No folders are open or revoked.';
+  }
+
+  private syncFolderLeases(folders: PanelFolder[], revoked: string[]): void {
+    const revokedKeys = new Set(revoked.map(comparablePath));
+    for (const folder of folders) {
+      const key = comparablePath(folder.path);
+      if (revokedKeys.has(key)) {
+        const existingId = this.folderLeaseIds.get(key);
+        if (existingId) {
+          this.leaseRegistry.revoke(existingId);
+          this.folderLeaseIds.delete(key);
+        }
+        continue;
+      }
+      let leaseId = this.folderLeaseIds.get(key);
+      if (!leaseId || !this.leaseRegistry.allowsNewAccess(leaseId)) {
+        leaseId = this.leaseRegistry.grant('folder', key);
+        this.folderLeaseIds.set(key, leaseId);
+      }
+      if (folder.openDocuments > 0) this.leaseRegistry.retain(leaseId, 'open-document');
+      else this.leaseRegistry.release(leaseId, 'open-document');
+    }
   }
 
   private accessLeaseItem(row: AccessRow): HTMLLIElement {
@@ -2392,11 +2462,18 @@ class WrytroveApp {
     if (row.state === 'revoked') {
       item.append(this.accessLeaseButton('Restore access', row.path, async () => {
         await restoreFolderAccess(row.path);
+        this.folderLeaseIds.delete(comparablePath(row.path));
         this.toast('Folder access record cleared. Choose the folder again to use it.');
       }));
     } else if (row.action === 'revoke') {
       item.append(this.accessLeaseButton('Revoke access', row.path, async () => {
         await revokeFolderAccess(row.path);
+        const key = comparablePath(row.path);
+        const leaseId = this.folderLeaseIds.get(key);
+        if (leaseId) {
+          this.leaseRegistry.revoke(leaseId);
+          this.folderLeaseIds.delete(key);
+        }
         this.toast('Access revoked. Wrytrove will refuse new reads and writes in this folder.');
       }));
     }
@@ -2451,7 +2528,7 @@ class WrytroveApp {
       case 'settings': this.showDialog('settings-dialog'); void this.renderAccessLeases(); break;
       case 'shortcuts': this.showDialog('help-dialog'); break;
       case 'ai': this.toggleAiPanel(); break;
-      case 'about': await this.confirm('A little space for big ideas.', `Wrytrove 0.5.0 is an open-source text and code editor. Your files stay yours. This is an early preview; save important work regularly.`, [{ id: 'ok', label: 'Sounds good', style: 'primary' }], 'ABOUT WRYTROVE'); break;
+      case 'about': await this.confirm('A little space for big ideas.', `Wrytrove ${__APP_VERSION__} is an open-source text and code editor. Your files stay yours. This is an early preview; save important work regularly.`, [{ id: 'ok', label: 'Sounds good', style: 'primary' }], 'ABOUT WRYTROVE'); break;
       case 'bold': case 'italic': case 'code': case 'strike': case 'link': case 'quote': case 'bullets': case 'numbers': case 'tasks': case 'code-block': case 'smart-typography': case 'heading':
         this.runFormat(action); break;
       case 'line-duplicate':
@@ -2678,6 +2755,9 @@ class WrytroveApp {
         doc.state = createEditorState(decoded.text, this.settings, (update) => this.onEditorUpdate(update), cursor);
         doc.savedDoc = doc.state.doc;
         doc.revision++;
+        this.docStore.open({ id: doc.id, path: refPath(doc.ref), content: decoded.text, baseHash: hash });
+        if (this.lastStatsKey.startsWith(`${doc.id}:`)) this.lastStatsKey = '';
+        if (this.minimapCache?.key.startsWith(`${doc.id}:`)) this.minimapCache = null;
         if (this.activeId === doc.id) {
           this.view.setState(doc.state);
           this.applyEditorPreferences();

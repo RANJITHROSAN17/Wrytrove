@@ -46,4 +46,19 @@ describe('DocumentStore service', () => {
     expect(store.close('d1')).toBe(false);
     expect(store.list().map((d) => d.id)).toEqual(['d2']);
   });
+
+  it('keeps dirty true if markModified arrives before an async save finishes and updates path on Save As', () => {
+    const store = new DocumentStore();
+    store.open({ id: 'd1', path: null, content: 'draft', baseHash: null });
+    const edited = store.markModified('d1');
+    expect(edited.dirty).toBe(true);
+    expect(edited.revision).toBe(2);
+
+    // Simulate another edit arriving while the disk write was in flight.
+    store.markModified('d1');
+    const saved = store.markSaved('d1', edited.revision, 'h-disk', 'C:\\notes\\draft.md');
+    expect(saved.dirty).toBe(true);
+    expect(saved.baseHash).toBe('h-disk');
+    expect(saved.path).toBe('C:\\notes\\draft.md');
+  });
 });
