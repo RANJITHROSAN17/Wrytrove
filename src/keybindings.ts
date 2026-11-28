@@ -17,6 +17,37 @@ export interface KeybindingConflict {
   readonly commands: readonly CommandId[];
 }
 
+export interface KeybindingResolution {
+  readonly commandId: CommandId;
+  readonly action: string;
+  readonly conflict: KeybindingConflict | null;
+}
+
+export const COMMAND_ACTIONS: Readonly<Record<CommandId, { action: string; label: string }>> = {
+  'settings.open': { action: 'settings', label: 'Open Settings' },
+  'commandPalette.open': { action: 'command-palette', label: 'Command Palette' },
+  'file.save': { action: 'save', label: 'Save' },
+  'file.open': { action: 'open', label: 'Open Files' },
+  'search.find': { action: 'find', label: 'Find' },
+  'ai.askDocument': { action: 'ai-ask', label: 'Ask Document' },
+};
+
+/** Built-in navigation and workbench chords that custom keybindings must never override or break. */
+export const RESERVED_NAVIGATION_CHORDS: ReadonlyMap<string, string> = new Map([
+  ['Ctrl+N', 'New file'],
+  ['Ctrl+W', 'Close tab'],
+  ['Ctrl+H', 'Replace'],
+  ['Ctrl+B', 'Toggle sidebar / Bold'],
+  ['Ctrl+I', 'Italic'],
+  ['Ctrl+K', 'Link'],
+  ['Ctrl+P', 'Quick open'],
+  ['Ctrl+G', 'Go to line'],
+  ['Ctrl+Shift+S', 'Save as'],
+  ['Ctrl+Shift+F', 'Find in folder'],
+  ['Ctrl+Tab', 'Next tab'],
+  ['Ctrl+Shift+Tab', 'Previous tab'],
+]);
+
 export const DEFAULT_KEYBINDINGS: readonly KeybindingEntry[] = [
   { commandId: 'settings.open', chord: 'Ctrl+,', protected: true },
   { commandId: 'commandPalette.open', chord: 'Ctrl+Shift+P', protected: true },
@@ -27,6 +58,7 @@ export const DEFAULT_KEYBINDINGS: readonly KeybindingEntry[] = [
 ];
 
 const VALID_COMMAND_IDS = new Set<string>(DEFAULT_KEYBINDINGS.map((b) => b.commandId));
+const COMMAND_ORDER = new Map<CommandId, number>(DEFAULT_KEYBINDINGS.map((b, i) => [b.commandId, i]));
 
 export function normalizeChord(chord: string): string {
   return chord
@@ -35,6 +67,14 @@ export function normalizeChord(chord: string): string {
     .filter(Boolean)
     .map((part) => (part.length === 1 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1).toLowerCase()))
     .join('+');
+}
+
+export function formatChordFromKey(context: { key: string; shiftKey: boolean; altKey: boolean }): string | null {
+  if (context.altKey) return null;
+  const rawKey = context.key;
+  if (!rawKey || ['Control', 'Meta', 'Shift', 'Alt'].includes(rawKey)) return null;
+  const keyPart = rawKey === ' ' ? 'Space' : rawKey.length === 1 ? rawKey.toUpperCase() : rawKey;
+  return normalizeChord(`Ctrl+${context.shiftKey ? 'Shift+' : ''}${keyPart}`);
 }
 
 export function sanitizeKeybindings(raw: unknown): KeybindingEntry[] {
@@ -90,6 +130,53 @@ export function detectKeybindingConflicts(bindings: readonly KeybindingEntry[]):
     }
   }
   return conflicts;
+}
+
+export interface BuiltInShortcutConflict {
+  readonly chord: string;
+  readonly commandId: CommandId;
+  readonly reservedFor: string;
+}
+
+/** Detect bindings whose chord collides with built-in navigation so callers can warn and keep navigation intact. */
+export function detectReservedNavigationConflicts(bindings: readonly KeybindingEntry[]): BuiltInShortcutConflict[] {
+  const out: BuiltInShortcutConflict[] = [];
+  for (const b of bindings) {
+    const norm = normalizeChord(b.chord);
+    const reservedFor = RESERVED_NAVIGATION_CHORDS.get(norm);
+    if (reservedFor) {
+      out.push({ chord: norm, commandId: b.commandId, reservedFor });
+    }
+  }
+  return out;
+}
+
+export function resolveKeybinding(
+  chord: string,
+  bindings: readonly KeybindingEntry[] = DEFAULT_KEYBINDINGS,
+): KeybindingResolution | null {
+  const norm = normalizeChord(chord);
+  if (!norm) return null;
+  const sanitized = sanitizeKeybindings(bindings);
+  const matches = sanitized
+    .filter((b) => normalizeChord(b.chord) === norm)
+    .sort((a, b) => {
+      if (Boolean(a.protected) !== Boolean(b.protected)) return a.protected ? -1 : 1;
+      return (COMMAND_ORDER.get(a.commandId) ?? 0) - (COMMAND_ORDER.get(b.commandId) ?? 0);
+    });
+  if (matches.length === 0) return null;
+  const winner = matches[0];
+  const conflict = matches.length > 1 ? { chord: norm, commands: matches.map((m) => m.commandId) } : null;
+  return {
+    commandId: winner.commandId,
+    action: COMMAND_ACTIONS[winner.commandId].action,
+    conflict,
+  };
+}
+
+export function getCommandChord(commandId: CommandId, bindings: readonly KeybindingEntry[] = DEFAULT_KEYBINDINGS): string {
+  const found = sanitizeKeybindings(bindings).find((b) => b.commandId === commandId);
+  return found?.chord ?? DEFAULT_KEYBINDINGS.find((b) => b.commandId === commandId)!.chord;
 }
 
 export function resetKeybindings(): KeybindingEntry[] {

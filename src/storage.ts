@@ -4,6 +4,8 @@ import { sanitizeFocus, type FocusSettings } from './focus-mode';
 import { sanitizeGoal, type WritingGoal } from './word-stats';
 import { DAILY_FORMATS, DEFAULT_DAILY_TEMPLATE, isSafeRelativePath, type DailyFormat } from './daily';
 import { DEFAULT_SPEECH_ENDPOINT, LOCAL_SPEECH_ENDPOINTS, normalizeChunkMs, normalizeSpeechLanguage } from './dictation';
+import { resolveLocale, type LocaleId } from './i18n';
+import { resetKeybindings, sanitizeKeybindings, type KeybindingEntry } from './keybindings';
 
 export interface Settings {
   theme: 'dark' | 'light';
@@ -38,6 +40,10 @@ export interface Settings {
   daily: { format: DailyFormat; template: string; folder: string };
   /** Path of the capture file inside the opened folder; empty means `Inbox.md`. */
   capturePath: string;
+  /** UI language and direction bundle (`src/i18n.ts`); defaults to English. */
+  locale: LocaleId;
+  /** User-configurable keyboard shortcuts (`src/keybindings.ts`). */
+  keybindings: KeybindingEntry[];
   /**
    * Dictation against a speech server on this computer. `enabled` is session-only consent, like
    * `aiEnabled`: it is never restored from storage, so every launch starts with the microphone off.
@@ -52,6 +58,8 @@ export const defaults: Settings = {
   focus: sanitizeFocus(null), goal: { target: 0, date: '' },
   daily: { format: 'yyyy-mm-dd', template: DEFAULT_DAILY_TEMPLATE, folder: 'Daily' },
   capturePath: '',
+  locale: 'en',
+  keybindings: resetKeybindings(),
   dictation: { enabled: false, endpoint: DEFAULT_SPEECH_ENDPOINT, chunkMs: 4000, language: 'en' },
 };
 export const SETTINGS_KEY = 'wrytrove.settings.v1';
@@ -124,13 +132,15 @@ export function loadSettings(): LoadedSettings {
           folder: typeof saved.daily?.folder === 'string' && (saved.daily.folder === '' || isSafeRelativePath(saved.daily.folder)) ? saved.daily.folder : 'Daily',
         },
         capturePath: typeof saved.capturePath === 'string' && saved.capturePath.length <= 200 ? saved.capturePath : '',
+        locale: resolveLocale(saved.locale),
+        keybindings: sanitizeKeybindings(saved.keybindings),
         // Consent is never read back from storage; only the server choice is remembered.
         dictation: sanitizeDictation(saved.dictation),
       },
     };
   } catch {
     // A saved recovery snapshot may contain unsaved work. The caller must not delete or overwrite it.
-    return { settings: { ...defaults, recovery: false, aiEnabled: false, dictation: { ...defaults.dictation, enabled: false } }, readFailed: true };
+    return { settings: { ...defaults, keybindings: resetKeybindings(), recovery: false, aiEnabled: false, dictation: { ...defaults.dictation, enabled: false } }, readFailed: true };
   }
 }
 

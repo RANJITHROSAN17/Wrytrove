@@ -3,6 +3,8 @@ import { getDirection, resolveLocale, SECURITY_CONSENT_VERSION, t } from '../src
 import {
   DEFAULT_KEYBINDINGS,
   detectKeybindingConflicts,
+  detectReservedNavigationConflicts,
+  getCommandChord,
   normalizeChord,
   resetKeybindings,
   sanitizeKeybindings,
@@ -69,5 +71,15 @@ describe('user-configurable keybindings', () => {
     expect(settings?.chord).toBe('Ctrl+,');
     expect(palette?.chord).toBe('Ctrl+Shift+P');
     expect(resetKeybindings()).toEqual(DEFAULT_KEYBINDINGS);
+    expect(getCommandChord('ai.askDocument', sanitized)).toBe('Ctrl+Shift+A');
+  });
+
+  it('flags collisions against reserved built-in navigation chords and exposes localized Arabic strings', () => {
+    const bindings = sanitizeKeybindings([{ commandId: 'file.save', chord: 'Ctrl+W' }]);
+    const reserved = detectReservedNavigationConflicts(bindings);
+    expect(reserved).toEqual([{ chord: 'Ctrl+W', commandId: 'file.save', reservedFor: 'Close tab' }]);
+    expect(t('ar', 'command.settings')).toBe('فتح الإعدادات');
+    expect(t('ar', 'command.save')).toBe('حفظ');
+    expect(t('ar', 'keybindings.reset')).toBe('Reset all shortcuts to defaults');
   });
 });

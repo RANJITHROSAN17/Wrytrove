@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { buildAskDocumentRequest } from '../src/ai';
 import {
   buildAskScopePreview,
   chunkDocument,
@@ -163,5 +164,20 @@ describe('citation verification and 30-fixture synthetic evaluation', () => {
     expect(report.passed).toBe(30);
     expect(report.notFoundAccuracy).toBe(1);
     expect(report.citationPrecision).toBeGreaterThan(0.8);
+  });
+
+  it('builds a bounded Ollama ask-document payload with chunk span headers', async () => {
+    const chunks = await chunkDocument('Line 1: hello\nLine 2: world', { sourceId: 'doc-opaque', sourceRevision: 1 });
+    const req = buildAskDocumentRequest({
+      model: 'llama3.2',
+      question: 'What is on line 2?',
+      passages: chunks,
+    });
+    expect(req.model).toBe('llama3.2');
+    expect(req.stream).toBe(false);
+    expect(req.prompt).toContain('[chunk-1:L1-L2]');
+    expect(req.system).toContain('Not found in the sent scope.');
+    expect(() => buildAskDocumentRequest({ model: 'llama3.2', question: '   ', passages: chunks })).toThrow(/question/u);
+    expect(() => buildAskDocumentRequest({ model: 'bad model name!', question: 'hi', passages: chunks })).toThrow(/model/u);
   });
 });

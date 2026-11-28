@@ -389,3 +389,20 @@ describe('pre-rename recovery compatibility', () => {
     expect(await hasPartialSessionMetadata()).toBe(false);
   });
 });
+
+describe('locale and keybinding persistence', () => {
+  it('persists supported locales and falls back to en for unsupported values', () => {
+    expect(saveSettings({ ...defaults, locale: 'ar' })).toBe(true);
+    expect(loadSettings().settings.locale).toBe('ar');
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ locale: 'xx-INVALID' }));
+    expect(loadSettings().settings.locale).toBe('en');
+  });
+
+  it('persists sanitized keybindings while keeping protected settings and palette bindings', () => {
+    const custom = defaults.keybindings.map((k) => k.commandId === 'file.save' ? { ...k, chord: 'ctrl + shift + l' } : k);
+    expect(saveSettings({ ...defaults, keybindings: custom })).toBe(true);
+    const loaded = loadSettings().settings.keybindings;
+    expect(loaded.find((k) => k.commandId === 'file.save')?.chord).toBe('Ctrl+Shift+L');
+    expect(loaded.find((k) => k.commandId === 'settings.open')?.chord).toBe('Ctrl+,');
+  });
+});

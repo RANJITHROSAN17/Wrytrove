@@ -11,12 +11,24 @@ import { allLanguages, applyEditorExtensions, applyFocus, clearGhost, createEdit
 import { inspectNativeFile, LargeFileView } from './large-file-view';
 import { currentEditableFileLimit } from './large-file-policy';
 import { MAX_FILE_BYTES, MAX_FILE_MIB, decodeFile, encodeFile, sha256, type LineEnding, type TextEncoding } from './encoding';
-import { menuMove, modShortcut } from './shortcuts';
+import { getDirection, resolveLocale, t, type LocaleId, type LocaleKey } from './i18n';
+import {
+  COMMAND_ACTIONS,
+  detectKeybindingConflicts,
+  detectReservedNavigationConflicts,
+  getCommandChord,
+  normalizeChord,
+  resetKeybindings,
+  sanitizeKeybindings,
+  type CommandId,
+} from './keybindings';
+import { menuMove, resolveEditorShortcut } from './shortcuts';
 import { checkNativeFileChange, chooseSaveTarget, describeNativeSaveMetadata, desktop, ExternalChangeError, fileName, NativeFileTooLargeError, NativeSaveError, pickFiles, pickNativePaths, readNative, refPath, writeTo, type FileRef, type NativeSaveMetadata, type OpenedFile, type OpenFailure, type WriteOutcome } from './platform';
 import { planConflictRetry, sameNativePath, saveAttempt, type ConflictChoice } from './save-conflict';
-import { buildCompletionRequest, complete, listModels, runAction, DEFAULT_MODEL } from './ai';
+import { buildAskDocumentRequest, buildCompletionRequest, complete, listModels, runAction, runAskDocument, DEFAULT_MODEL } from './ai';
 import { AI_PROVIDERS, AiSessionConsent, aiAttemptLedger, previewAiPayload, type AiCapability } from './ai-provider';
 import { MAX_ACTION_SELECTION, buildActionRequest, getAiAction, type AiActionId } from './ai-actions';
+import { buildAskScopePreview, chunkDocument, retrievePassages, type AskAnswerResult } from './ask-document';
 import { hasPartialSessionMetadata, loadSession, loadSettings, MAX_FONT_SIZE, MIN_FONT_SIZE, saveSession, saveSettings, type SavedDocument, type Session, type Settings } from './storage';
 import { chooseRestoreText, classifyDraft, nextJournalSequence, type DraftInput, type RecoveryRelation } from './recovery-journal';
 import { KeyUnavailableError, type JournalKeyRing } from './recovery-crypto';
@@ -146,6 +158,9 @@ class WrytroveApp {
   private aiActionPreparing = false;
   private aiActionBusy = false;
   private aiActionController: AbortController | null = null;
+  private askBusy = false;
+  private askPreparing = false;
+  private askController: AbortController | null = null;
   private lastTitle = '';
   private findOpen = false;
   private findRegex = false;
@@ -193,6 +208,17 @@ class WrytroveApp {
       applyReview: (target, replacement) => this.applyReviewedChange(target, replacement),
       focusEditor: () => this.view.focus(),
       showAiActions: () => this.showAiActions(),
+      showAskDocument: () => this.showAskDocument(),
+      getCommandShortcut: (action) => this.shortcutForAction(action),
+      dirtyWorkspacePaths: () => this.docs.filter((doc) => this.dirty(doc) && doc.displayPath).map((doc) => doc.displayPath!),
+      activeWorkspaceRelative: () => this.active?.displayPath ?? null,
+      rebuildNoteIndexAfterMove: async () => {
+        this.invalidateNoteIndex();
+        if (this.notesOpen && this.indexEnabled) await this.buildNoteIndex(true);
+      },
+      onNoteMoved: async (rootName, oldPath, newPath, updatedPaths) => {
+        await this.refreshDocsAfterNoteMove(rootName, oldPath, newPath, updatedPaths);
+      },
       lineCount: () => this.view.state.doc.lines,
       goToLine: (line, column) => this.goToLine(line, column),
       openWorkspaceFile: async (entry, line, column) => { await this.openWorkspaceFile(entry, line, column); },
@@ -2140,9 +2166,111 @@ class WrytroveApp {
     $<HTMLInputElement>('#setting-daily-folder').value = this.settings.daily.folder;
     this.renderDictationSettings();
     $('#setting-goal-value').textContent = this.goalTracker.target ? `${this.goalTracker.words.toLocaleString()} of ${this.goalTracker.target.toLocaleString()}` : 'Off';
+    this.applyLocaleAndShortcuts();
     this.applyEditorPreferences();
     this.renderRecoveryStatus();
     this.renderStorageWarning();
+  }
+
+  private tr(key: LocaleKey, params?: Readonly<Record<string, string>>): string {
+    return t(this.settings.locale, key, params);
+  }
+
+  private shortcutForAction(action: string): string | undefined {
+    const entry = (Object.entries(COMMAND_ACTIONS) as [CommandId, { action: string; label: string }][])
+      .find(([, meta]) => meta.action === action);
+    return entry ? getCommandChord(entry[0], this.settings.keybindings) : undefined;
+  }
+
+  private applyLocaleAndShortcuts(): void {
+    const locale: LocaleId = resolveLocale(this.settings.locale);
+    this.settings.locale = locale;
+    document.documentElement.lang = locale;
+    document.documentElement.dir = getDirection(locale);
+    $<HTMLSelectElement>('#setting-locale').value = locale;
+    $('#settings-recovery-footnote').textContent = this.tr('recovery.notBackup');
+    $('#setting-keybindings-reset').textContent = this.tr('keybindings.reset');
+    $('#arena-cloud-consent-note').textContent = this.tr('security.cloudConsent');
+
+    // Update shortcut <kbd> labels on customizable menu items and Save toolbar tooltip without
+    // overriding default English button aria-labels used by Playwright & screen-reader locators.
+    const menuBindings: [string, CommandId][] = [
+      ['settings', 'settings.open'],
+      ['command-palette', 'commandPalette.open'],
+      ['save', 'file.save'],
+      ['open', 'file.open'],
+      ['find', 'search.find'],
+      ['ai-ask', 'ai.askDocument'],
+    ];
+    for (const [action, commandId] of menuBindings) {
+      const chord = getCommandChord(commandId, this.settings.keybindings).replace(/\+/gu, ' ');
+      const item = document.querySelector<HTMLElement>(`[data-menu-panel] [data-action="${action}"] kbd`);
+      if (item) item.textContent = chord;
+    }
+    const saveTool = document.querySelector<HTMLElement>('.toolbar [data-action="save"]');
+    if (saveTool) {
+      saveTool.title = `${this.tr('command.save')} (${getCommandChord('file.save', this.settings.keybindings)})`;
+    }
+    this.renderKeybindingsSettings();
+  }
+
+  private renderKeybindingsSettings(): void {
+    const list = $('#setting-keybindings-list');
+    const status = $('#setting-keybindings-status');
+    list.replaceChildren();
+    const entries = sanitizeKeybindings(this.settings.keybindings);
+    this.settings.keybindings = entries;
+    const conflicts = detectKeybindingConflicts(entries);
+    const reserved = detectReservedNavigationConflicts(entries);
+    const conflictMap = new Map(conflicts.map((c) => [c.chord.toLowerCase(), c]));
+    const reservedMap = new Map(reserved.map((r) => [r.chord.toLowerCase(), r]));
+
+    for (const entry of entries) {
+      const li = document.createElement('li');
+      const left = document.createElement('span');
+      left.textContent = COMMAND_ACTIONS[entry.commandId].label;
+      if (entry.protected) {
+        const tag = el('span', 'keybinding-protected');
+        tag.textContent = '(protected)';
+        left.append(tag);
+      }
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'input compact keybinding-input';
+      input.value = entry.chord;
+      input.setAttribute('aria-label', `${COMMAND_ACTIONS[entry.commandId].label} shortcut`);
+      input.spellcheck = false;
+      input.autocomplete = 'off';
+      input.addEventListener('change', () => {
+        const normalized = normalizeChord(input.value);
+        if (!normalized) {
+          input.value = entry.chord;
+          status.textContent = 'Enter a shortcut chord such as Ctrl+K or Ctrl+Shift+L.';
+          return;
+        }
+        const next = entries.map((item) => item.commandId === entry.commandId
+          ? { ...item, chord: normalized }
+          : item);
+        this.settings.keybindings = sanitizeKeybindings(next);
+        this.persistSettings();
+      });
+      li.append(left, input);
+      list.append(li);
+    }
+
+    if (conflicts.length > 0) {
+      const first = conflicts[0];
+      const winnerLabel = COMMAND_ACTIONS[first.commands[0]].label;
+      status.textContent = this.tr('keybindings.conflict', { chord: first.chord, command: winnerLabel });
+      status.classList.add('error');
+    } else if (reserved.length > 0) {
+      const first = reserved[0];
+      status.textContent = `Built-in navigation (${first.reservedFor}) keeps ${first.chord} active over custom assignment.`;
+      status.classList.add('error');
+    } else if (reservedMap.size === 0 && conflictMap.size === 0) {
+      status.textContent = 'No shortcut conflicts.';
+      status.classList.remove('error');
+    }
   }
 
   private persistSettings(): boolean {
@@ -2338,6 +2466,7 @@ class WrytroveApp {
       case 'new-template': this.openTemplateDialog('template'); break;
       case 'tab-outline': this.showTabOutline(); break;
       case 'notes-panel': case 'sidebar-notes': this.toggleNotesPanel(); break;
+      case 'ai-ask': this.showAskDocument(); break;
       case 'build-index': void this.buildNoteIndex(true); break;
       case 'clear-index': this.indexEnabled = false; this.indexUpdates.cancel(); this.indexSnapshot = false; this.indexUpdateFailures.clear(); this.indexUpdateFailureOverflow = false; this.cancelNoteIndexRefresh(); this.noteIndex.clear(); this.indexStale = true; this.indexNeedsRefresh = true; this.indexProblem = null; this.toast('The local note index was cleared. Nothing on disk was changed.'); this.renderNotesPanel(); break;
       case 'focus-mode': this.toggleFocus('focus'); break;
@@ -2517,6 +2646,208 @@ class WrytroveApp {
    * are sent. Replace actions always open the diff review; nothing is applied
    * or saved here.
    */
+  private async refreshDocsAfterNoteMove(
+    rootName: string,
+    oldPath: string,
+    newPath: string,
+    updatedPaths: readonly string[],
+  ): Promise<void> {
+    const affected = new Set([oldPath, newPath, ...updatedPaths].map((p) => p.toLowerCase()));
+    for (const doc of this.docs) {
+      const rel = doc.displayPath;
+      if (!rel || this.dirty(doc) || !affected.has(rel.toLowerCase())) continue;
+      const targetRel = rel.toLowerCase() === oldPath.toLowerCase() ? newPath : rel;
+      const entry = await this.workbench.findWorkspaceEntry(rootName, targetRel);
+      if (!entry) continue;
+      try {
+        const opened = entry.kind === 'native'
+          ? await this.loadNativeForOpen(entry.path, entry.relative)
+          : await readWorkspaceFile(entry);
+        if (!opened) continue;
+        const decoded = decodeFile(opened.bytes);
+        const hash = await sha256(opened.bytes);
+        doc.name = entry.name;
+        doc.ref = opened.ref;
+        doc.displayPath = entry.relative;
+        doc.encoding = decoded.encoding;
+        doc.savedEncoding = decoded.encoding;
+        doc.lineEnding = decoded.lineEnding;
+        doc.savedLineEnding = decoded.lineEnding;
+        doc.hash = hash;
+        const cursor = Math.min(doc.state.selection.main.head, decoded.text.length);
+        doc.state = createEditorState(decoded.text, this.settings, (update) => this.onEditorUpdate(update), cursor);
+        doc.savedDoc = doc.state.doc;
+        doc.revision++;
+        if (this.activeId === doc.id) {
+          this.view.setState(doc.state);
+          this.applyEditorPreferences();
+          void this.applyLanguage();
+        }
+      } catch { /* Keep the existing tab buffer if reloading one refreshed file fails. */ }
+    }
+    this.renderAll();
+  }
+
+  private showAskDocument(): void {
+    if (!this.aiPanelOpen) this.toggleAiPanel();
+    const input = $<HTMLInputElement>('#ai-ask-question');
+    $('#ai-ask-section').scrollIntoView({ block: 'nearest' });
+    input.focus();
+    if (!desktop) {
+      this.renderAskStatus('Ask this document runs in the Windows desktop app, not this browser preview.', true);
+    }
+  }
+
+  private renderAskStatus(message: string, error = false): void {
+    const status = $('#ai-ask-status');
+    status.textContent = message;
+    status.classList.toggle('error', error);
+  }
+
+  private renderAskResult(result: AskAnswerResult | null): void {
+    const box = $('#ai-ask-result');
+    const outcome = $('#ai-ask-outcome');
+    const answerEl = $('#ai-ask-answer');
+    const list = $('#ai-ask-citations');
+    list.replaceChildren();
+    if (!result) {
+      box.hidden = true;
+      answerEl.textContent = '';
+      outcome.textContent = '';
+      return;
+    }
+    box.hidden = false;
+    outcome.textContent = result.outcome === 'not-found' ? 'Not found in sent scope' : 'Verified scope answer';
+    outcome.classList.toggle('not-found', result.outcome === 'not-found');
+    answerEl.textContent = result.answer;
+    for (const citation of result.citations) {
+      const li = document.createElement('li');
+      if (citation.verified && citation.lineStart !== null) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ask-citation-badge verified';
+        btn.textContent = `${citation.chunkId} · Lines ${citation.lineStart}–${citation.lineEnd ?? citation.lineStart} · verified`;
+        btn.addEventListener('click', () => this.goToLine(citation.lineStart!));
+        li.append(btn);
+      } else {
+        const badge = document.createElement('span');
+        badge.className = 'ask-citation-badge unverified';
+        badge.textContent = `${citation.chunkId} · citation unavailable`;
+        li.append(badge);
+      }
+      list.append(li);
+    }
+  }
+
+  private async runAskDocumentFlow(): Promise<void> {
+    if (this.askBusy || this.askPreparing) return;
+    this.askPreparing = true;
+    try { await this.executeAskDocumentRequest(); }
+    finally { this.askPreparing = false; }
+  }
+
+  private async executeAskDocumentRequest(): Promise<void> {
+    const question = $<HTMLInputElement>('#ai-ask-question').value.trim();
+    if (!question) {
+      this.renderAskStatus('Enter a question about the active document.', true);
+      return;
+    }
+    const doc = this.active;
+    const rev = doc.revision;
+    const text = doc.state.doc.toString();
+    if (!text.trim()) {
+      this.renderAskResult({ outcome: 'not-found', answer: 'Not found in the sent scope.', citations: [], unverifiableCount: 0 });
+      this.renderAskStatus('The active document is empty; nothing was sent.');
+      return;
+    }
+    const chunks = await chunkDocument(text, { sourceId: doc.id, sourceRevision: rev });
+    const hits = retrievePassages(chunks, question);
+    if (!hits.length) {
+      this.renderAskResult({ outcome: 'not-found', answer: 'Not found in the sent scope.', citations: [], unverifiableCount: 0 });
+      this.renderAskStatus('No matching passages in this document; nothing was sent.');
+      return;
+    }
+    if (!desktop) {
+      this.renderAskStatus('Ask this document runs in the Windows desktop app, not this browser preview.', true);
+      this.toast('Install the Windows desktop app to ask questions over local documents with Ollama.');
+      return;
+    }
+
+    const model = this.settings.model;
+    const consentEpoch = this.aiConsentEpoch;
+    const passages = hits.map((h) => h.chunk);
+    let scopePreview: ReturnType<typeof buildAskScopePreview>;
+    try {
+      buildAskDocumentRequest({ model, question, passages });
+      scopePreview = buildAskScopePreview({ provider: 'ollama', model, question, passages, sourceRevision: rev });
+    } catch (error) {
+      this.renderAskStatus(this.errorText(error), true);
+      return;
+    }
+
+    const needsConsent = !this.aiConsent.has('ollama', model, 'ask-document');
+    if (needsConsent) {
+      const spanList = passages.map((p) => `${p.chunkId} (L${p.lineStart}–L${p.lineEnd})`).join(', ');
+      const choice = await this.confirm(
+        'Ask this document via Ollama?',
+        `Sends ${passages.length} retrieved excerpt(s) [${spanList}] (${scopePreview.payloadPreview.sourceCodeUnits.toLocaleString()} code units) and your ${scopePreview.payloadPreview.instructionCodeUnits.toLocaleString()}-unit question to ${scopePreview.destination} using “${model}”. ${scopePreview.warning} Wrytrove asks once per session for this model and Ask-Document.`,
+        [{ id: 'cancel', label: 'Cancel' }, { id: 'send', label: 'Send excerpts', style: 'primary' }],
+        'YOUR CHOICE',
+      );
+      if (choice !== 'send') {
+        this.renderAskStatus('Nothing was sent.');
+        return;
+      }
+    }
+
+    if (this.activeId !== doc.id || doc.revision !== rev || this.settings.model !== model || this.aiConsentEpoch !== consentEpoch
+      || $<HTMLInputElement>('#ai-ask-question').value.trim() !== question) {
+      this.renderAskStatus('The document, model, or question changed while preparing. Nothing was sent.', true);
+      return;
+    }
+    if (needsConsent) this.aiConsent.grant('ollama', model, 'ask-document');
+
+    const controller = new AbortController();
+    this.askController = controller;
+    this.askBusy = true;
+    const runBtn = $<HTMLButtonElement>('#ai-ask-run');
+    runBtn.disabled = true;
+    $('#ai-ask-cancel').hidden = false;
+    this.renderAskResult(null);
+    this.renderAskStatus(`Retrieving answer from ${passages.length} excerpt(s) via ${model}…`);
+    let timedOut = false;
+    const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, 60_000);
+    try {
+      aiAttemptLedger.record(scopePreview.payloadPreview);
+      const result = await runAskDocument({ model, question, passages }, controller.signal);
+      if (controller.signal.aborted) return;
+      if (this.activeId !== doc.id || doc.revision !== rev) {
+        this.renderAskStatus('The document changed while the model was working; stale answer discarded.', true);
+        return;
+      }
+      this.renderAskResult(result);
+      const verifiedCount = result.citations.filter((c) => c.verified).length;
+      const unavailableCount = result.citations.length - verifiedCount;
+      this.renderAskStatus(
+        result.outcome === 'not-found'
+          ? 'Not found in the sent excerpts.'
+          : `Ready · ${verifiedCount} verified citation(s)${unavailableCount ? ` · ${unavailableCount} unavailable` : ''}.`,
+      );
+    } catch (error) {
+      if (controller.signal.aborted && !timedOut) {
+        this.renderAskStatus('Ask-Document cancelled.');
+        return;
+      }
+      this.renderAskStatus(timedOut ? 'Ask-Document timed out.' : `Ask-Document failed: ${this.errorText(error)}`, true);
+    } finally {
+      window.clearTimeout(timeout);
+      if (this.askController === controller) this.askController = null;
+      this.askBusy = false;
+      runBtn.disabled = false;
+      $('#ai-ask-cancel').hidden = true;
+    }
+  }
+
   private async runAiAction(): Promise<void> {
     if (this.aiActionBusy || this.aiActionPreparing) return;
     this.aiActionPreparing = true;
@@ -2685,6 +3016,16 @@ class WrytroveApp {
       this.persistSettings(); this.view.focus();
     });
     $('#setting-theme').addEventListener('change', (event) => { this.settings.theme = (event.target as HTMLSelectElement).value as 'dark' | 'light'; this.persistSettings(); });
+    $('#setting-locale').addEventListener('change', (event) => {
+      this.settings.locale = resolveLocale((event.target as HTMLSelectElement).value);
+      this.persistSettings();
+      this.toast(`Language: ${this.settings.locale} (${getDirection(this.settings.locale).toUpperCase()})`);
+    });
+    $('#setting-keybindings-reset').addEventListener('click', () => {
+      this.settings.keybindings = resetKeybindings();
+      this.persistSettings();
+      this.toast('Custom shortcuts reset to defaults.');
+    });
     $('#setting-font').addEventListener('change', (event) => { this.settings.fontSize = Number((event.target as HTMLSelectElement).value); this.persistSettings(); });
     $('#setting-wrap').addEventListener('click', () => this.toggleWrap());
     $('#setting-recent').addEventListener('click', () => {
@@ -2791,6 +3132,11 @@ class WrytroveApp {
     $('#ai-action-run').addEventListener('click', () => { void this.runAiAction(); });
     $('#ai-action-cancel').addEventListener('click', () => this.cancelAiAction());
     $('#ai-action-copy').addEventListener('click', () => { void this.copyAiActionAnswer(); });
+    $('#ai-ask-run').addEventListener('click', () => { void this.runAskDocumentFlow(); });
+    $('#ai-ask-cancel').addEventListener('click', () => this.askController?.abort());
+    $('#ai-ask-question').addEventListener('keydown', (event) => {
+      if ((event as KeyboardEvent).key === 'Enter') { event.preventDefault(); void this.runAskDocumentFlow(); }
+    });
     $('#ai-diagnostics-copy').addEventListener('click', () => { void this.copyAiDiagnostics(); });
     $('#ai-diagnostics-clear').addEventListener('click', () => { aiAttemptLedger.clear(); const output = $<HTMLTextAreaElement>('#ai-diagnostics-output'); output.value = ''; output.hidden = true; $('#ai-diagnostics-status').textContent = 'Session diagnostics cleared; clipboard contents are unchanged.'; });
     $('#test-ai').addEventListener('click', () => { void this.checkAi(); });
@@ -2978,21 +3324,28 @@ class WrytroveApp {
     if (event.key === 'F3' && this.findOpen) { event.preventDefault(); event.shiftKey ? findPrevious(this.view) : findNext(this.view); return; }
     if (event.altKey && !mod && key === 'z') { event.preventDefault(); this.toggleWrap(); return; }
     if (!mod || event.altKey) return;
-    if (event.shiftKey && (key === 'f' || key === 'p')) {
-      event.preventDefault(); event.stopPropagation(); void this.handleAction(key === 'f' ? 'find-files' : 'command-palette'); return;
-    }
-    const resolved = modShortcut({
-      key, shiftKey: event.shiftKey, altKey: event.altKey,
-      // Ctrl+B means "bold" only where bold can exist: a Markdown note with a real selection.
-      // Everywhere else it keeps its documented "toggle sidebar" behaviour.
-      // Guarded: this runs on every Ctrl chord, including ones with no active document.
-      markdownBuffer: isMarkdownName(this.active?.name ?? ''),
-      hasSelection: !!this.view && this.view.state.selection.main.from !== this.view.state.selection.main.to,
-    });
-    if (!resolved) return;
+    const resolution = resolveEditorShortcut(
+      {
+        key: event.key,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+        // Ctrl+B means "bold" only where bold can exist: a Markdown note with a real selection.
+        // Everywhere else it keeps its documented "toggle sidebar" behaviour.
+        markdownBuffer: isMarkdownName(this.active?.name ?? ''),
+        hasSelection: !!this.view && this.view.state.selection.main.from !== this.view.state.selection.main.to,
+      },
+      this.settings.keybindings,
+    );
+    if (!resolution.shortcut) return;
     event.preventDefault(); event.stopPropagation();
-    if (resolved.kind === 'format') this.runFormat(resolved.format);
-    else void this.handleAction(resolved.action);
+    if (resolution.conflict) {
+      const winnerLabel = COMMAND_ACTIONS[resolution.conflict.commands[0]].label;
+      this.toast(this.tr('keybindings.conflict', { chord: resolution.conflict.chord, command: winnerLabel }));
+    } else if (resolution.reservedConflict) {
+      this.toast(`Built-in navigation kept for ${resolution.reservedConflict}.`);
+    }
+    if (resolution.shortcut.kind === 'format') this.runFormat(resolution.shortcut.format);
+    else void this.handleAction(resolution.shortcut.action);
   }
 
   private bindBrowserDrop(): void {

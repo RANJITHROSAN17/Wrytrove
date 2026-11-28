@@ -10,7 +10,14 @@ import { comparablePath } from './access-panel';
 import { isAccessRevokedError } from './access-revocation';
 import { ExternalChangeError, writeTo, type NativeSaveMetadata, type OpenedFile } from './platform';
 import { scanNoteRoots, type NoteScan } from './note-index-scan';
-import { MAX_WORKSPACE_ROOTS, createWorkspaceEntry, listWorkspaceDirectory, readWorkspaceFile, pickWorkspace, rankWorkspaceFiles, searchWorkspace, walkWorkspace, type DirectoryListing, type NewWorkspaceEntryKind, type SearchResult, type WalkProgress, type WorkspaceDirectory, type WorkspaceFile } from './workspace';
+import {
+  executeNoteMoveTransaction,
+  planNoteMove,
+  type NoteFileSnapshot,
+  type NoteMovePlan,
+  type NoteTransactionFs,
+} from './note-transaction';
+import { MAX_WORKSPACE_ROOTS, createWorkspaceEntry, listWorkspaceDirectory, readWorkspaceFile, pickWorkspace, rankWorkspaceFiles, searchWorkspace, walkWorkspace, validateNewEntryName, type DirectoryListing, type NewWorkspaceEntryKind, type SearchResult, type WalkProgress, type WorkspaceDirectory, type WorkspaceFile } from './workspace';
 
 import type { WorkbenchCommand } from './services/types';
 
@@ -35,6 +42,12 @@ export interface WorkbenchHost {
   applyReview(target: ReviewTarget, replacement: string): void;
   focusEditor(): void;
   showAiActions(): void;
+  showAskDocument?(): void;
+  getCommandShortcut?(action: string): string | undefined;
+  dirtyWorkspacePaths?(): string[];
+  activeWorkspaceRelative?(): string | null;
+  rebuildNoteIndexAfterMove?(): Promise<void>;
+  onNoteMoved?(rootName: string, oldPath: string, newPath: string, updatedPaths: readonly string[]): Promise<void>;
   lineCount(): number;
   goToLine(line: number, column?: number): void;
   openWorkspaceFile(entry: WorkspaceFile, line?: number, column?: number): Promise<void>;
@@ -79,6 +92,7 @@ export const COMMANDS: { label: string; action: string; shortcut?: string }[] = 
   { label: 'Save file', action: 'save', shortcut: 'Ctrl+S' },
   { label: 'Save as', action: 'save-as', shortcut: 'Ctrl+Shift+S' },
   { label: 'AI actions on selection', action: 'ai-actions' },
+  { label: 'Ask this document', action: 'ai-ask', shortcut: 'Ctrl+Shift+A' },
   { label: 'Review pasted change', action: 'review-change' },
   { label: 'Arena and change review', action: 'arena' },
   { label: 'Toggle sidebar', action: 'sidebar', shortcut: 'Ctrl+B' },
@@ -93,6 +107,7 @@ export const COMMANDS: { label: string; action: string; shortcut?: string }[] = 
   { label: 'Quick capture', action: 'quick-capture', shortcut: 'Ctrl+Alt+N' },
   { label: "Open today's note", action: 'daily-note', shortcut: 'Ctrl+Alt+D' },
   { label: 'New note from template', action: 'new-template' },
+  { label: 'Move or rename note', action: 'move-note' },
   { label: 'Outline of this note', action: 'tab-outline', shortcut: 'Ctrl+Shift+O' },
   { label: 'Toggle notes panel', action: 'notes-panel', shortcut: 'Ctrl+Alt+B' },
   { label: 'Set daily writing goal', action: 'goal' },
@@ -127,6 +142,13 @@ export class Workbench {
   private browserTarget: ReviewTarget | null = null;
   private arenaController: AbortController | null = null;
   private arenaResults: ({ target: ReviewTarget | null; text: string; mode: ArenaMode } | null)[] = [];
+  private moveNotes: { root: WorkspaceRootState; relative: string }[] = [];
+  private movePlanState: {
+    root: WorkspaceRootState;
+    plan: NoteMovePlan;
+    encodingByPath: Map<string, { encoding: ReturnType<typeof decodeFile>['encoding']; lineEnding: ReturnType<typeof decodeFile>['lineEnding'] }>;
+  } | null = null;
+  private movingNote = false;
 
   constructor(private readonly host: WorkbenchHost) { this.bind(); }
 
@@ -139,6 +161,8 @@ export class Workbench {
       case 'goto-line': this.showGoto(); return true;
       case 'command-palette': this.showCommands(); return true;
       case 'ai-actions': this.host.showAiActions(); return true;
+      case 'ai-ask': (this.host.showAskDocument ?? this.host.showAiActions).call(this.host); return true;
+      case 'move-note': await this.showMoveNote(); return true;
       case 'review-change': this.openReview(); return true;
       case 'arena': this.showArena(); return true;
       default: return false;
@@ -550,7 +574,8 @@ export class Workbench {
     for (const command of COMMANDS.filter((item) => item.label.toLowerCase().includes(query))) {
       const button = element('button', 'picker-row'); button.type = 'button';
       const name = element('strong'); name.textContent = command.label; button.append(name);
-      if (command.shortcut) { const detail = element('small'); detail.textContent = command.shortcut; button.append(detail); }
+      const shortcut = this.host.getCommandShortcut?.(command.action) ?? command.shortcut;
+      if (shortcut) { const detail = element('small'); detail.textContent = shortcut; button.append(detail); }
       button.addEventListener('click', () => { $<HTMLDialogElement>('#command-dialog').close(); void this.host.action(command.action); });
       list.append(button);
     }
@@ -943,6 +968,310 @@ export class Workbench {
     return scanNoteRoots(this.roots.map((root) => root.folder), signal);
   }
 
+  /** Locate a file inside a named workspace root (used after note move/rename). */
+  async findWorkspaceEntry(rootName: string, relative: string): Promise<WorkspaceFile | null> {
+    const root = this.roots.find((item) => item.folder.name === rootName);
+    if (!root) return null;
+    return this.findFile(root, relative);
+  }
+
+  /**
+   * Reviewable note move/rename transaction (`src/note-transaction.ts`):
+   * scans the selected root, plans link repairs, surfaces ambiguous stem matches for
+   * explicit manual confirmation, and only rebuilds the note index after commit succeeds.
+   */
+  private async showMoveNote(): Promise<void> {
+    if (!this.roots.length) {
+      this.host.toast('Open a folder first — note move and wikilink repair operate on workspace notes.');
+      return;
+    }
+    this.movePlanState = null;
+    this.moveNotes = [];
+    const sourceSelect = $<HTMLSelectElement>('#move-note-source');
+    const destInput = $<HTMLInputElement>('#move-note-dest');
+    const commitBtn = $<HTMLButtonElement>('#move-note-commit');
+    sourceSelect.replaceChildren();
+    $('#move-note-plan').hidden = true;
+    $('#move-note-edits').replaceChildren();
+    $('#move-note-skipped').hidden = true;
+    commitBtn.disabled = true;
+    $('#move-note-status').textContent = 'Loading Markdown notes in your open workspace…';
+    this.show('move-note-dialog');
+
+    try {
+      for (const root of this.roots) {
+        const scan = await scanNoteRoots([root.folder]);
+        for (const item of scan.files) {
+          this.moveNotes.push({ root, relative: item.relative });
+        }
+      }
+      if (!this.moveNotes.length) {
+        $('#move-note-status').textContent = 'No Markdown notes found in the open workspace folder.';
+        return;
+      }
+      this.moveNotes.forEach((entry, index) => {
+        const opt = document.createElement('option');
+        opt.value = String(index);
+        opt.textContent = this.roots.length > 1
+          ? `${this.rootLabel(entry.root)}/${entry.relative}`
+          : entry.relative;
+        sourceSelect.append(opt);
+      });
+      const activeRel = this.host.activeWorkspaceRelative?.() ?? null;
+      const activeIdx = activeRel ? this.moveNotes.findIndex((entry) => entry.relative === activeRel) : -1;
+      const defaultIdx = activeIdx >= 0 ? activeIdx : 0;
+      sourceSelect.value = String(defaultIdx);
+      destInput.value = this.moveNotes[defaultIdx].relative;
+      $('#move-note-status').textContent = 'Choose a new path or filename, then click Preview plan.';
+      destInput.focus();
+      destInput.select();
+    } catch (error) {
+      $('#move-note-status').textContent = `Could not list workspace notes: ${this.error(error)}`;
+    }
+  }
+
+  private invalidateMovePlan(message = 'Inputs changed. Click Preview plan to review affected links.'): void {
+    this.movePlanState = null;
+    $('#move-note-plan').hidden = true;
+    $('#move-note-edits').replaceChildren();
+    $<HTMLButtonElement>('#move-note-commit').disabled = true;
+    $('#move-note-status').textContent = message;
+  }
+
+  private async previewMoveNote(): Promise<void> {
+    if (this.movingNote) return;
+    const idx = Number($<HTMLSelectElement>('#move-note-source').value);
+    const selected = this.moveNotes[idx];
+    if (!selected) {
+      $('#move-note-status').textContent = 'Select a source note first.';
+      return;
+    }
+    const oldPath = selected.relative;
+    const newPath = $<HTMLInputElement>('#move-note-dest').value.trim().replace(/\\/gu, '/');
+    if (!newPath || !isSafeRelativePath(newPath)) {
+      $('#move-note-status').textContent = 'Enter a safe relative path inside the workspace folder.';
+      return;
+    }
+    for (const part of newPath.split('/')) {
+      try { validateNewEntryName(part); }
+      catch (err) {
+        $('#move-note-status').textContent = this.error(err);
+        return;
+      }
+    }
+    if (oldPath === newPath) {
+      $('#move-note-status').textContent = 'Destination path must differ from the source note path.';
+      return;
+    }
+
+    $('#move-note-status').textContent = 'Scanning workspace notes and verifying hashes…';
+    $<HTMLButtonElement>('#move-note-commit').disabled = true;
+    try {
+      const scan = await scanNoteRoots([selected.root.folder]);
+      const snapshots: NoteFileSnapshot[] = [];
+      const encodingByPath = new Map<string, { encoding: ReturnType<typeof decodeFile>['encoding']; lineEnding: ReturnType<typeof decodeFile>['lineEnding'] }>();
+      for (const item of scan.files) {
+        const entry = await this.findFile(selected.root, item.relative);
+        if (!entry) {
+          snapshots.push({ path: item.relative, content: '', sha256: '', readable: false, skipReason: 'not accessible' });
+          continue;
+        }
+        const opened = await readWorkspaceFile(entry);
+        const decoded = decodeFile(opened.bytes);
+        const digest = await sha256(opened.bytes);
+        encodingByPath.set(item.relative, { encoding: decoded.encoding, lineEnding: decoded.lineEnding });
+        snapshots.push({
+          path: item.relative,
+          content: decoded.text,
+          sha256: digest,
+          readable: true,
+        });
+      }
+      for (const issue of scan.issues) {
+        const colon = issue.indexOf(':');
+        if (colon > 0) {
+          snapshots.push({
+            path: issue.slice(0, colon).trim(),
+            content: '',
+            sha256: '',
+            readable: false,
+            skipReason: issue.slice(colon + 1).trim() || 'skipped',
+          });
+        }
+      }
+      const plan = planNoteMove({ oldPath, newPath, files: snapshots });
+      const dirtyPaths = new Set((this.host.dirtyWorkspacePaths?.() ?? []).map((p) => p.toLowerCase()));
+      const involved = [plan.oldPath, plan.newPath, ...new Set(plan.affectedLinks.map((e) => e.sourcePath))];
+      const dirtyHit = involved.find((p) => dirtyPaths.has(p.toLowerCase()));
+      if (dirtyHit) {
+        this.invalidateMovePlan(`Save or discard unsaved edits in “${dirtyHit}” before moving notes.`);
+        return;
+      }
+
+      this.movePlanState = { root: selected.root, plan, encodingByPath };
+      this.renderMovePlan(plan);
+    } catch (error) {
+      this.invalidateMovePlan(`Could not plan move: ${this.error(error)}`);
+    }
+  }
+
+  private renderMovePlan(plan: NoteMovePlan): void {
+    const planBox = $('#move-note-plan');
+    const summary = $('#move-note-summary');
+    const list = $('#move-note-edits');
+    const skipped = $('#move-note-skipped');
+    list.replaceChildren();
+
+    const cleanCount = plan.affectedLinks.length - plan.ambiguousLinks.length;
+    summary.textContent = `${plan.oldPath} → ${plan.newPath} · ${cleanCount} exact link(s), ${plan.ambiguousLinks.length} ambiguous link(s)`;
+
+    if (!plan.affectedLinks.length) {
+      const none = element('li', 'notes-hint');
+      none.textContent = 'No incoming [[wiki links]] point to this note.';
+      list.append(none);
+    } else {
+      for (const edit of plan.affectedLinks) {
+        const item = element('li');
+        const label = element('label');
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = edit.accepted;
+        checkbox.addEventListener('change', () => { edit.accepted = checkbox.checked; });
+        const text = element('span');
+        text.textContent = `${edit.sourcePath}:${edit.line}  ${edit.originalLink} → ${edit.proposedLink}`;
+        label.append(checkbox, text);
+        if (edit.ambiguous) {
+          const badge = element('span', 'move-ambiguous-badge');
+          badge.textContent = 'AMBIGUOUS — review manually';
+          label.append(badge);
+        }
+        item.append(label);
+        list.append(item);
+      }
+    }
+
+    if (plan.skippedFiles.length) {
+      skipped.hidden = false;
+      skipped.textContent = `Skipped (${plan.skippedFiles.length}): ${plan.skippedFiles.slice(0, 4).map((s) => `${s.path} (${s.reason})`).join('; ')}`;
+    } else {
+      skipped.hidden = true;
+      skipped.textContent = '';
+    }
+
+    planBox.hidden = false;
+    $<HTMLButtonElement>('#move-note-commit').disabled = false;
+    $('#move-note-status').textContent = plan.ambiguousLinks.length
+      ? 'Review the plan. Ambiguous stem matches are unchecked by default — check only the ones you want repaired.'
+      : 'Plan ready. Click Move and repair links to apply.';
+  }
+
+  /** Build a `NoteTransactionFs` adapter over a workspace root using verified read/write paths. */
+  createWorkspaceNoteTransactionFs(
+    root: WorkspaceRootState,
+    encodingByPath: ReadonlyMap<string, { encoding: ReturnType<typeof decodeFile>['encoding']; lineEnding: ReturnType<typeof decodeFile>['lineEnding'] }> = new Map(),
+  ): NoteTransactionFs {
+    type RemovableDirectory = IterableDirectory & { removeEntry?: (name: string) => Promise<void> };
+    return {
+      readHash: async (relative) => {
+        const entry = await this.findFile(root, relative);
+        if (!entry) return null;
+        const opened = await readWorkspaceFile(entry);
+        return sha256(opened.bytes);
+      },
+      readContent: async (relative) => {
+        const entry = await this.findFile(root, relative);
+        if (!entry) return null;
+        const opened = await readWorkspaceFile(entry);
+        return decodeFile(opened.bytes).text;
+      },
+      stageWrite: async (relative, content, expectedHash) => {
+        if (!isSafeRelativePath(relative)) throw new Error(`Invalid path: ${relative}`);
+        const segments = relative.split('/').filter(Boolean);
+        const name = segments.pop();
+        if (!name) throw new Error(`Invalid note path: ${relative}`);
+        const format = encodingByPath.get(relative) ?? encodingByPath.get(this.movePlanState?.plan.oldPath ?? '') ?? { encoding: 'UTF-8' as const, lineEnding: 'LF' as const };
+        const bytes = encodeFile(content, format.encoding, format.lineEnding);
+        if (expectedHash === null) {
+          const existing = await this.findFile(root, relative);
+          if (existing) throw new Error(`Destination already exists: ${relative}`);
+          const parent = await this.resolveFolder(root, segments, true);
+          const created = await createWorkspaceEntry(root.folder, parent, name, 'file') as WorkspaceFile;
+          const emptyHash = await sha256(new Uint8Array());
+          const openedEmpty = await readWorkspaceFile(created);
+          await writeTo(openedEmpty.ref, bytes, created.name, emptyHash);
+          return;
+        }
+        const entry = await this.findFile(root, relative);
+        if (!entry) throw new Error(`Missing target note: ${relative}`);
+        const opened = await readWorkspaceFile(entry);
+        const currentHash = await sha256(opened.bytes);
+        if (currentHash !== expectedHash) throw new ExternalChangeError();
+        await writeTo(opened.ref, bytes, entry.name, currentHash);
+      },
+      removeFile: async (relative, expectedHash) => {
+        const entry = await this.findFile(root, relative);
+        if (!entry) throw new Error(`Source note missing before removal: ${relative}`);
+        const opened = await readWorkspaceFile(entry);
+        const currentHash = await sha256(opened.bytes);
+        if (currentHash !== expectedHash) throw new ExternalChangeError();
+        if (entry.kind === 'browser') {
+          const segments = relative.split('/').filter(Boolean);
+          const name = segments.pop();
+          const parent = await this.resolveFolder(root, segments, false);
+          if (name && parent.kind === 'browser' && typeof (parent.handle as RemovableDirectory).removeEntry === 'function') {
+            await (parent.handle as RemovableDirectory).removeEntry!(name);
+            return;
+          }
+        }
+        throw new Error('Could not remove the original file automatically; delete it manually after verifying the moved file.');
+      },
+      rebuildIndex: async () => {
+        await this.refreshRoot(root);
+        await this.host.rebuildNoteIndexAfterMove?.();
+      },
+    };
+  }
+
+  private async commitMoveNote(): Promise<void> {
+    if (this.movingNote || !this.movePlanState) return;
+    const { root, plan, encodingByPath } = this.movePlanState;
+    const dirtyPaths = new Set((this.host.dirtyWorkspacePaths?.() ?? []).map((p) => p.toLowerCase()));
+    const touched = [plan.oldPath, plan.newPath, ...new Set(plan.affectedLinks.filter((e) => e.accepted).map((e) => e.sourcePath))];
+    const dirtyHit = touched.find((p) => dirtyPaths.has(p.toLowerCase()));
+    if (dirtyHit) {
+      $('#move-note-status').textContent = `Save or discard unsaved edits in “${dirtyHit}” before committing.`;
+      return;
+    }
+
+    this.movingNote = true;
+    $<HTMLButtonElement>('#move-note-commit').disabled = true;
+    $<HTMLButtonElement>('#move-note-preview').disabled = true;
+    $('#move-note-status').textContent = 'Executing note move and link updates…';
+    try {
+      const fs = this.createWorkspaceNoteTransactionFs(root, encodingByPath);
+      const result = await executeNoteMoveTransaction(plan, fs);
+      if (result.status === 'aborted') {
+        $('#move-note-status').textContent = `Move aborted without changing files: ${result.reason ?? 'conflict detected'}`;
+        return;
+      }
+      if (result.status === 'partial') {
+        await this.refreshRoot(root);
+        $('#move-note-status').textContent = `Copied to ${plan.newPath}, but ${result.reason ?? 'move was partial.'} Original kept at ${result.manualCopyPath ?? plan.oldPath}.`;
+        this.host.toast(`Moved content to ${plan.newPath}; remove ${result.manualCopyPath ?? plan.oldPath} manually.`);
+        return;
+      }
+      await this.host.onNoteMoved?.(root.folder.name, plan.oldPath, plan.newPath, result.updatedFiles);
+      const updatedLinks = Math.max(0, result.updatedFiles.length - 1);
+      this.host.toast(`Moved ${plan.oldPath} → ${plan.newPath} · updated ${updatedLinks} linked file(s)${result.skippedAmbiguousCount ? ` · skipped ${result.skippedAmbiguousCount} ambiguous link(s)` : ''}.`);
+      $<HTMLDialogElement>('#move-note-dialog').close();
+    } catch (error) {
+      $('#move-note-status').textContent = `Move failed: ${this.error(error)}`;
+    } finally {
+      this.movingNote = false;
+      $<HTMLButtonElement>('#move-note-preview').disabled = false;
+    }
+  }
+
   /** Re-list one root's top level so a newly created note appears in the tree immediately. */
   private async refreshRoot(root: WorkspaceRootState): Promise<void> {
     if (!this.roots.includes(root)) return;
@@ -972,6 +1301,17 @@ export class Workbench {
     }
     $('#workspace-query').addEventListener('keydown', (event) => { if ((event as KeyboardEvent).key === 'Enter') { event.preventDefault(); void this.runSearch(); } });
     $('#workspace-search-dialog').addEventListener('close', () => this.searchController?.abort());
+    $('#move-note-source').addEventListener('change', () => {
+      const idx = Number($<HTMLSelectElement>('#move-note-source').value);
+      const selected = this.moveNotes[idx];
+      if (selected) $<HTMLInputElement>('#move-note-dest').value = selected.relative;
+      this.invalidateMovePlan();
+    });
+    $('#move-note-dest').addEventListener('input', () => this.invalidateMovePlan());
+    $('#move-note-preview').addEventListener('click', () => { void this.previewMoveNote(); });
+    $('#move-note-commit').addEventListener('click', () => { void this.commitMoveNote(); });
+    $('#move-note-dialog').addEventListener('cancel', (event) => { if (this.movingNote) event.preventDefault(); });
+    $('#move-note-dialog').addEventListener('close', () => { this.movePlanState = null; this.moveNotes = []; });
     $('#quick-input').addEventListener('input', () => this.renderQuick());
     $('#quick-dialog').addEventListener('close', () => { this.quickController?.abort(); this.quickGeneration++; });
     $('#goto-submit').addEventListener('click', () => this.submitGoto());
