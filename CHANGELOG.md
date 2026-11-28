@@ -2,6 +2,12 @@
 
 ## Unreleased — after 0.5.0
 
+### AI workspace Q&A, streaming & sync guidance
+
+- Upgrade **Ask your notes (read-only)** (`src/ask-workspace.ts`, `src/ai-provider-adapter.ts`): search bounded excerpts across open workspace folders and live open tabs (`Workspace notes`) or `Current document`, preview exact passages/bytes offline via **Preview scope**, and jump straight to verified file + line citations.
+- Add incremental streaming with **Cancel** (`src/bounded-json.ts` `boundedLines`, Ollama NDJSON in `src/ai.ts`, Arena SSE in `src/arena.ts`) behind a unified provider adapter with strict per-request cloud cost/size confirmation for `Arena Cloud API` and zero silent fallback between providers.
+- Document shared/synced-folder conflict safeguards for OneDrive, Dropbox, Google Drive, and iCloud Drive in `docs/USER-GUIDE.md` (focus-time clean-tab reload, SHA-256 save conflict checks, local-only recovery state, and `Compare files…` conflict resolution).
+
 ### Side-by-side editing, search & export
 
 - Add **Split editor view** (`Ctrl+\`, toolbar toggle, or **View → Toggle split editor** / tab context menu **Open in split pane**): open two editable CodeMirror panes side by side showing either two different tabs or two scroll/cursor views of the same document with bidirectional edit sync (`src/tab-ops.ts`, `src/editor.ts`, `src/main.ts`).

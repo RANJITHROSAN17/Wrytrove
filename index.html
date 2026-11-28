@@ -179,15 +179,38 @@
         </section>
         <div class="assistant-divider"></div>
         <section class="ai-ask" id="ai-ask-section" aria-labelledby="ai-ask-title">
-          <h3 id="ai-ask-title">Ask this document</h3>
-          <p class="model-note">Retrieves matching excerpts from the active document (up to 512 KiB) and verifies every cited line locally.</p>
+          <h3 id="ai-ask-title">Ask your notes (read-only)</h3>
+          <p class="model-note">Retrieves bounded excerpts from the current file or open folder notes, previews exact bytes before sending, streams read-only answers, and verifies every citation locally.</p>
+          <div class="ai-ask-controls">
+            <label class="model-label" for="ai-ask-scope">SCOPE</label>
+            <select id="ai-ask-scope" class="input compact" aria-label="Ask scope">
+              <option value="document">Current document</option>
+              <option value="workspace">Workspace notes (open folders)</option>
+            </select>
+            <label class="model-label" for="ai-ask-provider">PROVIDER</label>
+            <select id="ai-ask-provider" class="input compact" aria-label="Ask provider">
+              <option value="ollama">Ollama (loopback)</option>
+              <option value="arena">Arena Cloud API</option>
+            </select>
+          </div>
+          <div id="ai-ask-arena-fields" class="ai-ask-arena-fields" hidden>
+            <label class="model-label" for="ai-ask-arena-key">ARENA API KEY (MEMORY ONLY)</label>
+            <input id="ai-ask-arena-key" class="input" type="password" autocomplete="off" spellcheck="false" placeholder="Paste Arena API key (never saved)">
+            <label class="model-label" for="ai-ask-arena-model">ARENA MODEL ID</label>
+            <input id="ai-ask-arena-model" class="input" value="coding-router-preview" autocomplete="off" spellcheck="false">
+            <p class="model-note">Cloud provider: every request asks explicit cost/size confirmation before sending to api.arena.ai.</p>
+          </div>
           <label class="model-label" for="ai-ask-question">QUESTION</label>
           <input id="ai-ask-question" class="input" maxlength="2000" autocomplete="off" spellcheck="false" placeholder="e.g. Where is session consent reset?">
           <div class="ai-action-run-row">
-            <button type="button" id="ai-ask-run" class="primary-action">Ask document</button>
+            <button type="button" id="ai-ask-preview-btn" class="outline-button">Preview scope</button>
+            <button type="button" id="ai-ask-run" class="primary-action">Ask</button>
             <button type="button" id="ai-ask-cancel" class="text-button" hidden>Cancel</button>
           </div>
-          <p class="dialog-status" id="ai-ask-status" role="status" aria-live="polite">Ask a question about the active document.</p>
+          <div class="ask-scope-preview" id="ai-ask-scope-preview" hidden aria-label="Pre-send scope preview">
+            <ul id="ai-ask-scope-list"></ul>
+          </div>
+          <p class="dialog-status" id="ai-ask-status" role="status" aria-live="polite">Ask a question about the current document or workspace notes.</p>
           <section class="ai-action-result" id="ai-ask-result" hidden aria-label="Document answer">
             <div class="ai-action-result-heading"><strong>Answer</strong><span id="ai-ask-outcome" class="ask-outcome-badge"></span></div>
             <pre id="ai-ask-answer" class="ai-action-output" tabindex="0" aria-label="Ask document answer text"></pre>

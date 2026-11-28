@@ -25,10 +25,13 @@ import {
 import { menuMove, resolveEditorShortcut } from './shortcuts';
 import { checkNativeFileChange, chooseSaveTarget, describeNativeSaveMetadata, desktop, ExternalChangeError, fileName, NativeFileTooLargeError, NativeSaveError, pickFiles, pickNativePaths, readNative, refPath, writeTo, type FileRef, type NativeSaveMetadata, type OpenedFile, type OpenFailure, type WriteOutcome } from './platform';
 import { planConflictRetry, sameNativePath, saveAttempt, type ConflictChoice } from './save-conflict';
-import { buildAskDocumentRequest, buildCompletionRequest, complete, listModels, runAction, runAskDocument, DEFAULT_MODEL } from './ai';
-import { AI_PROVIDERS, AiSessionConsent, aiAttemptLedger, previewAiPayload, type AiCapability } from './ai-provider';
+import { buildAskDocumentRequest, buildCompletionRequest, complete, listModels, runAction, DEFAULT_MODEL } from './ai';
+import { AI_PROVIDERS, AiSessionConsent, aiAttemptLedger, previewAiPayload, type AiCapability, type AiProvider } from './ai-provider';
+import { buildAskConfirmation, executeProviderAskStream, type AskProviderRequest } from './ai-provider-adapter';
+import { ARENA_DEFAULT_MODEL } from './arena';
 import { MAX_ACTION_SELECTION, buildActionRequest, getAiAction, type AiActionId } from './ai-actions';
-import { buildAskScopePreview, chunkDocument, retrievePassages, type AskAnswerResult } from './ask-document';
+import { chunkDocument, retrievePassages, type AskAnswerResult } from './ask-document';
+import { retrieveWorkspacePassages, type WorkspaceAskNote, type WorkspacePassageMeta } from './ask-workspace';
 import { hasPartialSessionMetadata, loadSession, loadSettings, MAX_FONT_SIZE, MIN_FONT_SIZE, saveSession, saveSettings, type SavedDocument, type Session, type Settings } from './storage';
 import { chooseRestoreText, classifyDraft, nextJournalSequence, type DraftInput, type RecoveryRelation } from './recovery-journal';
 import { KeyUnavailableError, type JournalKeyRing } from './recovery-crypto';
@@ -3373,7 +3376,7 @@ class WrytroveApp {
     $('#ai-ask-section').scrollIntoView({ block: 'nearest' });
     input.focus();
     if (!desktop) {
-      this.renderAskStatus('Ask this document runs in the Windows desktop app, not this browser preview.', true);
+      this.renderAskStatus('Use Preview scope here, or install the desktop app to stream answers from Ollama or Arena.', true);
     }
   }
 
@@ -3383,7 +3386,31 @@ class WrytroveApp {
     status.classList.toggle('error', error);
   }
 
-  private renderAskResult(result: AskAnswerResult | null): void {
+  private updateAskProviderUi(): void {
+    const provider = ($<HTMLSelectElement>('#ai-ask-provider').value === 'arena' ? 'arena' : 'ollama') as AiProvider;
+    $('#ai-ask-arena-fields').hidden = provider !== 'arena';
+    const modelInput = $<HTMLInputElement>('#ai-ask-arena-model');
+    if (!modelInput.value.trim()) modelInput.value = ARENA_DEFAULT_MODEL;
+    this.renderAskScopePreview(null);
+  }
+
+  private renderAskScopePreview(lines: readonly string[] | null): void {
+    const box = $('#ai-ask-scope-preview');
+    const list = $('#ai-ask-scope-list');
+    list.replaceChildren();
+    if (!lines?.length) {
+      box.hidden = true;
+      return;
+    }
+    for (const line of lines) {
+      const li = document.createElement('li');
+      li.textContent = line;
+      list.append(li);
+    }
+    box.hidden = false;
+  }
+
+  private renderAskResult(result: AskAnswerResult | null, workspaceMeta?: ReadonlyMap<string, WorkspacePassageMeta>): void {
     const box = $('#ai-ask-result');
     const outcome = $('#ai-ask-outcome');
     const answerEl = $('#ai-ask-answer');
@@ -3402,11 +3429,15 @@ class WrytroveApp {
     for (const citation of result.citations) {
       const li = document.createElement('li');
       if (citation.verified && citation.lineStart !== null) {
+        const meta = workspaceMeta?.get(citation.chunkId);
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'ask-citation-badge verified';
-        btn.textContent = `${citation.chunkId} · Lines ${citation.lineStart}–${citation.lineEnd ?? citation.lineStart} · verified`;
-        btn.addEventListener('click', () => this.goToLine(citation.lineStart!));
+        const locationLabel = meta ? `${meta.relative} · ` : '';
+        btn.textContent = `${citation.chunkId} · ${locationLabel}Lines ${citation.lineStart}–${citation.lineEnd ?? citation.lineStart} · verified`;
+        btn.addEventListener('click', () => {
+          void this.jumpToCitation(citation.lineStart!, meta);
+        });
         li.append(btn);
       } else {
         const badge = document.createElement('span');
@@ -3418,6 +3449,167 @@ class WrytroveApp {
     }
   }
 
+  private async jumpToCitation(lineStart: number, meta?: WorkspacePassageMeta): Promise<void> {
+    if (!meta) {
+      this.goToLine(lineStart);
+      return;
+    }
+    if (meta.rootName === 'open-tabs') {
+      const openDoc = this.docs.find((doc) => doc.id === meta.relative);
+      if (openDoc) {
+        if (this.activeId !== openDoc.id) this.switchDoc(openDoc.id);
+        this.goToLine(lineStart);
+        return;
+      }
+    }
+    const entry = await this.workbench.findWorkspaceEntry(meta.rootName, meta.relative);
+    if (entry) {
+      await this.openWorkspaceFile(entry, lineStart);
+      return;
+    }
+    this.toast(`Could not locate ${meta.sourceId} in the current workspace.`);
+  }
+
+  private async collectWorkspaceAskNotes(): Promise<{ notes: WorkspaceAskNote[]; noteInfo: string }> {
+    const byKey = new Map<string, WorkspaceAskNote>();
+    let scanInfo = '';
+    const scan = await this.workbench.indexableFiles();
+    for (const file of scan.files) {
+      const key = `${file.rootName}/${file.relative}`;
+      byKey.set(key, {
+        rootName: file.rootName,
+        relative: file.relative,
+        name: file.name,
+        text: file.text,
+      });
+    }
+    if (scan.truncated || scan.skipped) {
+      scanInfo = ` (${scan.skipped} skipped${scan.truncated ? ', folder cap reached' : ''})`;
+    }
+    for (const doc of this.docs) {
+      const text = doc.state.doc.toString();
+      if (!text.trim()) continue;
+      let matchedKey: string | null = null;
+      if (doc.displayPath) {
+        for (const key of byKey.keys()) {
+          if (key.endsWith(`/${doc.displayPath}`) || key === doc.displayPath) {
+            matchedKey = key;
+            break;
+          }
+        }
+      }
+      if (matchedKey) {
+        const existing = byKey.get(matchedKey)!;
+        byKey.set(matchedKey, { ...existing, text, revision: doc.revision });
+      } else {
+        byKey.set(`open-tabs/${doc.id}`, {
+          rootName: 'open-tabs',
+          relative: doc.id,
+          name: doc.name,
+          text,
+          revision: doc.revision,
+        });
+      }
+    }
+    return { notes: [...byKey.values()], noteInfo: scanInfo };
+  }
+
+  private async prepareAskRequest(): Promise<{
+    request: AskProviderRequest;
+    confirmation: ReturnType<typeof buildAskConfirmation>;
+    scope: 'document' | 'workspace';
+    docId: string;
+    docRevision: number;
+    workspaceMeta?: ReadonlyMap<string, WorkspacePassageMeta>;
+    scanInfo: string;
+  } | null> {
+    const question = $<HTMLInputElement>('#ai-ask-question').value.trim();
+    if (!question) {
+      this.renderAskStatus('Enter a question first.', true);
+      return null;
+    }
+    const scope = $<HTMLSelectElement>('#ai-ask-scope').value === 'workspace' ? 'workspace' : 'document';
+    const provider = ($<HTMLSelectElement>('#ai-ask-provider').value === 'arena' ? 'arena' : 'ollama') as AiProvider;
+    const model = provider === 'arena'
+      ? ($<HTMLInputElement>('#ai-ask-arena-model').value.trim() || ARENA_DEFAULT_MODEL)
+      : this.settings.model;
+    const apiKey = provider === 'arena' ? $<HTMLInputElement>('#ai-ask-arena-key').value.trim() : undefined;
+
+    const doc = this.active;
+    const docRevision = doc.revision;
+    let passages: AskProviderRequest['passages'];
+    let workspaceMeta: ReadonlyMap<string, WorkspacePassageMeta> | undefined;
+    let scopeLabel: string;
+    let scanInfo = '';
+
+    if (scope === 'workspace') {
+      const collected = await this.collectWorkspaceAskNotes();
+      scanInfo = collected.noteInfo;
+      if (!collected.notes.length) {
+        this.renderAskResult({ outcome: 'not-found', answer: 'Not found in the sent scope.', citations: [], unverifiableCount: 0 });
+        this.renderAskStatus('No readable workspace notes or open tabs found; nothing was sent.');
+        return null;
+      }
+      const wsResult = await retrieveWorkspacePassages(collected.notes, question);
+      passages = wsResult.passages;
+      workspaceMeta = wsResult.metadata;
+      scopeLabel = `Workspace notes (${wsResult.searchedNotes} scanned${wsResult.truncated ? ', capped' : ''})`;
+      if (!passages.length) {
+        this.renderAskResult({ outcome: 'not-found', answer: 'Not found in the sent scope.', citations: [], unverifiableCount: 0 });
+        this.renderAskStatus('No matching passages in workspace notes; nothing was sent.');
+        return null;
+      }
+    } else {
+      const text = doc.state.doc.toString();
+      if (!text.trim()) {
+        this.renderAskResult({ outcome: 'not-found', answer: 'Not found in the sent scope.', citations: [], unverifiableCount: 0 });
+        this.renderAskStatus('The active document is empty; nothing was sent.');
+        return null;
+      }
+      const chunks = await chunkDocument(text, { sourceId: doc.name || doc.id, sourceRevision: docRevision });
+      const hits = retrievePassages(chunks, question);
+      passages = hits.map((h) => h.chunk);
+      scopeLabel = `Current document (${doc.name})`;
+      if (!passages.length) {
+        this.renderAskResult({ outcome: 'not-found', answer: 'Not found in the sent scope.', citations: [], unverifiableCount: 0 });
+        this.renderAskStatus('No matching passages in this document; nothing was sent.');
+        return null;
+      }
+    }
+
+    const request: AskProviderRequest = {
+      provider,
+      model,
+      question,
+      passages,
+      scopeLabel,
+      sourceRevision: scope === 'document' ? docRevision : null,
+      apiKey,
+    };
+
+    try {
+      if (provider === 'ollama') buildAskDocumentRequest({ model, question, passages });
+      const confirmation = buildAskConfirmation(request);
+      this.renderAskScopePreview(confirmation.summaryLines);
+      return { request, confirmation, scope, docId: doc.id, docRevision, workspaceMeta, scanInfo };
+    } catch (error) {
+      this.renderAskStatus(this.errorText(error), true);
+      return null;
+    }
+  }
+
+  private async previewAskScopeFlow(): Promise<void> {
+    if (this.askBusy || this.askPreparing) return;
+    this.askPreparing = true;
+    try {
+      const prepared = await this.prepareAskRequest();
+      if (!prepared) return;
+      this.renderAskStatus(`Preview ready — ${prepared.confirmation.preview.passages.length} excerpt(s), ~${prepared.confirmation.preview.payloadPreview.bodyBytes.toLocaleString()} UTF-8 bytes. Nothing was sent${prepared.scanInfo}.`);
+    } finally {
+      this.askPreparing = false;
+    }
+  }
+
   private async runAskDocumentFlow(): Promise<void> {
     if (this.askBusy || this.askPreparing) return;
     this.askPreparing = true;
@@ -3426,52 +3618,30 @@ class WrytroveApp {
   }
 
   private async executeAskDocumentRequest(): Promise<void> {
-    const question = $<HTMLInputElement>('#ai-ask-question').value.trim();
-    if (!question) {
-      this.renderAskStatus('Enter a question about the active document.', true);
-      return;
-    }
-    const doc = this.active;
-    const rev = doc.revision;
-    const text = doc.state.doc.toString();
-    if (!text.trim()) {
-      this.renderAskResult({ outcome: 'not-found', answer: 'Not found in the sent scope.', citations: [], unverifiableCount: 0 });
-      this.renderAskStatus('The active document is empty; nothing was sent.');
-      return;
-    }
-    const chunks = await chunkDocument(text, { sourceId: doc.id, sourceRevision: rev });
-    const hits = retrievePassages(chunks, question);
-    if (!hits.length) {
-      this.renderAskResult({ outcome: 'not-found', answer: 'Not found in the sent scope.', citations: [], unverifiableCount: 0 });
-      this.renderAskStatus('No matching passages in this document; nothing was sent.');
+    const prepared = await this.prepareAskRequest();
+    if (!prepared) return;
+    const { request, confirmation, scope, docId, docRevision, workspaceMeta } = prepared;
+    if (request.provider === 'arena' && !request.apiKey) {
+      this.renderAskStatus('Paste your Arena API key first (kept in memory only for this request).', true);
+      $<HTMLInputElement>('#ai-ask-arena-key').focus();
       return;
     }
     if (!desktop) {
-      this.renderAskStatus('Ask this document runs in the Windows desktop app, not this browser preview.', true);
-      this.toast('Install the Windows desktop app to ask questions over local documents with Ollama.');
+      this.renderAskStatus('Streaming Ask runs in the Windows desktop app, not this browser preview. Use Preview scope to inspect what would be sent.', true);
+      this.toast('Install the Windows desktop app to run live AI queries.');
       return;
     }
 
-    const model = this.settings.model;
     const consentEpoch = this.aiConsentEpoch;
-    const passages = hits.map((h) => h.chunk);
-    let scopePreview: ReturnType<typeof buildAskScopePreview>;
-    try {
-      buildAskDocumentRequest({ model, question, passages });
-      scopePreview = buildAskScopePreview({ provider: 'ollama', model, question, passages, sourceRevision: rev });
-    } catch (error) {
-      this.renderAskStatus(this.errorText(error), true);
-      return;
-    }
-
-    const needsConsent = !this.aiConsent.has('ollama', model, 'ask-document');
+    const capabilityKey: AiCapability = 'ask-document';
+    const isCloud = request.provider === 'arena' || confirmation.preview.route === 'cloud';
+    const needsConsent = isCloud || !this.aiConsent.has(request.provider, request.model, capabilityKey);
     if (needsConsent) {
-      const spanList = passages.map((p) => `${p.chunkId} (L${p.lineStart}–L${p.lineEnd})`).join(', ');
       const choice = await this.confirm(
-        'Ask this document via Ollama?',
-        `Sends ${passages.length} retrieved excerpt(s) [${spanList}] (${scopePreview.payloadPreview.sourceCodeUnits.toLocaleString()} code units) and your ${scopePreview.payloadPreview.instructionCodeUnits.toLocaleString()}-unit question to ${scopePreview.destination} using “${model}”. ${scopePreview.warning} Wrytrove asks once per session for this model and Ask-Document.`,
-        [{ id: 'cancel', label: 'Cancel' }, { id: 'send', label: 'Send excerpts', style: 'primary' }],
-        'YOUR CHOICE',
+        confirmation.title,
+        confirmation.message,
+        [{ id: 'cancel', label: 'Cancel' }, { id: 'send', label: isCloud ? 'Send to Arena API' : 'Send excerpts', style: 'primary' }],
+        confirmation.eyebrow,
       );
       if (choice !== 'send') {
         this.renderAskStatus('Nothing was sent.');
@@ -3479,32 +3649,53 @@ class WrytroveApp {
       }
     }
 
-    if (this.activeId !== doc.id || doc.revision !== rev || this.settings.model !== model || this.aiConsentEpoch !== consentEpoch
-      || $<HTMLInputElement>('#ai-ask-question').value.trim() !== question) {
+    if (
+      (scope === 'document' && (this.activeId !== docId || this.active.revision !== docRevision))
+      || (request.provider === 'ollama' && this.settings.model !== request.model)
+      || this.aiConsentEpoch !== consentEpoch
+      || $<HTMLInputElement>('#ai-ask-question').value.trim() !== request.question
+    ) {
       this.renderAskStatus('The document, model, or question changed while preparing. Nothing was sent.', true);
       return;
     }
-    if (needsConsent) this.aiConsent.grant('ollama', model, 'ask-document');
+    if (!isCloud && needsConsent) this.aiConsent.grant(request.provider, request.model, capabilityKey);
 
     const controller = new AbortController();
     this.askController = controller;
     this.askBusy = true;
     const runBtn = $<HTMLButtonElement>('#ai-ask-run');
+    const answerEl = $('#ai-ask-answer');
+    const resultBox = $('#ai-ask-result');
+    const outcomeEl = $('#ai-ask-outcome');
     runBtn.disabled = true;
     $('#ai-ask-cancel').hidden = false;
     this.renderAskResult(null);
-    this.renderAskStatus(`Retrieving answer from ${passages.length} excerpt(s) via ${model}…`);
+    resultBox.hidden = false;
+    outcomeEl.textContent = 'Streaming (read-only)…';
+    outcomeEl.classList.remove('not-found');
+    this.renderAskStatus(`Streaming answer from ${request.passages.length} excerpt(s) via ${request.provider} (${request.model})…`);
+
     let timedOut = false;
+    let partialStreamed = '';
     const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, 60_000);
     try {
-      aiAttemptLedger.record(scopePreview.payloadPreview);
-      const result = await runAskDocument({ model, question, passages }, controller.signal);
+      aiAttemptLedger.record(confirmation.preview.payloadPreview);
+      const result = await executeProviderAskStream(
+        request,
+        (accumulated) => {
+          partialStreamed = accumulated;
+          if (!controller.signal.aborted) {
+            answerEl.textContent = accumulated;
+          }
+        },
+        controller.signal,
+      );
       if (controller.signal.aborted) return;
-      if (this.activeId !== doc.id || doc.revision !== rev) {
+      if (scope === 'document' && (this.activeId !== docId || this.active.revision !== docRevision)) {
         this.renderAskStatus('The document changed while the model was working; stale answer discarded.', true);
         return;
       }
-      this.renderAskResult(result);
+      this.renderAskResult(result, workspaceMeta);
       const verifiedCount = result.citations.filter((c) => c.verified).length;
       const unavailableCount = result.citations.length - verifiedCount;
       this.renderAskStatus(
@@ -3514,10 +3705,15 @@ class WrytroveApp {
       );
     } catch (error) {
       if (controller.signal.aborted && !timedOut) {
-        this.renderAskStatus('Ask-Document cancelled.');
+        if (partialStreamed) {
+          outcomeEl.textContent = 'Cancelled (partial · read-only)';
+        } else {
+          resultBox.hidden = true;
+        }
+        this.renderAskStatus('Ask cancelled.');
         return;
       }
-      this.renderAskStatus(timedOut ? 'Ask-Document timed out.' : `Ask-Document failed: ${this.errorText(error)}`, true);
+      this.renderAskStatus(timedOut ? 'Ask timed out.' : `Ask failed: ${this.errorText(error)}`, true);
     } finally {
       window.clearTimeout(timeout);
       if (this.askController === controller) this.askController = null;
@@ -3840,6 +4036,9 @@ class WrytroveApp {
     $('#ai-action-run').addEventListener('click', () => { void this.runAiAction(); });
     $('#ai-action-cancel').addEventListener('click', () => this.cancelAiAction());
     $('#ai-action-copy').addEventListener('click', () => { void this.copyAiActionAnswer(); });
+    $('#ai-ask-provider').addEventListener('change', () => this.updateAskProviderUi());
+    $('#ai-ask-scope').addEventListener('change', () => this.renderAskScopePreview(null));
+    $('#ai-ask-preview-btn').addEventListener('click', () => { void this.previewAskScopeFlow(); });
     $('#ai-ask-run').addEventListener('click', () => { void this.runAskDocumentFlow(); });
     $('#ai-ask-cancel').addEventListener('click', () => this.askController?.abort());
     $('#ai-ask-question').addEventListener('keydown', (event) => {

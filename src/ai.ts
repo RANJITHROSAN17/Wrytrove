@@ -1,6 +1,6 @@
 import { fetch as nativeFetch } from '@tauri-apps/plugin-http';
 import { desktop } from './platform';
-import { boundedJson } from './bounded-json';
+import { boundedJson, boundedLines } from './bounded-json';
 import { AI_PROVIDERS, OLLAMA_API_BASE } from './ai-provider';
 import { buildActionRequest, cleanActionOutput, getAiAction, type AiActionId } from './ai-actions';
 import { parseAndVerifyCitations, type AskAnswerResult, type DocumentChunk } from './ask-document';
@@ -151,20 +151,43 @@ export function buildAskDocumentRequest(input: {
   };
 }
 
+export type OllamaFetch = (url: string, init: RequestInit & { maxRedirections?: number }) => Promise<Response>;
+
 /** Ask a question over bounded retrieved document passages and verify every citation against sent chunks. */
 export async function runAskDocument(
   input: { model: string; question: string; passages: readonly DocumentChunk[] },
   signal?: AbortSignal,
 ): Promise<AskAnswerResult> {
-  if (!desktop) throw new Error('Ask this document is available in the Windows desktop app, not this browser preview.');
-  const body = buildAskDocumentRequest(input);
-  const response = await nativeFetch(AI_PROVIDERS.ollama.endpoint, {
-    method: 'POST',
-    headers: { ...OLLAMA_HEADERS, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-    maxRedirections: 0,
-  });
+  return streamAskDocument(input, signal);
+}
+
+/** Stream a read-only Ask answer incrementally from Ollama NDJSON with abort support and strict byte limits. */
+export async function streamAskDocument(
+  input: {
+    model: string;
+    question: string;
+    passages: readonly DocumentChunk[];
+    onChunk?: (accumulated: string) => void;
+  },
+  signal?: AbortSignal,
+  transport?: OllamaFetch,
+): Promise<AskAnswerResult> {
+  const send = transport ?? (desktop ? nativeFetch : null);
+  if (!send) throw new Error('Ask this document is available in the Windows desktop app, not this browser preview.');
+  const body = { ...buildAskDocumentRequest(input), stream: true };
+  let response: Response;
+  try {
+    response = await send(AI_PROVIDERS.ollama.endpoint, {
+      method: 'POST',
+      headers: { ...OLLAMA_HEADERS, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+      maxRedirections: 0,
+    });
+  } catch {
+    if (signal?.aborted) throw new Error('Ask cancelled.');
+    throw new Error('Could not reach local Ollama. Check that it is running and try again.');
+  }
   if (!response.ok) {
     let detail = '';
     try {
@@ -173,8 +196,33 @@ export async function runAskDocument(
     } catch { /* Use a generic status if the error body is absent, malformed or too large. */ }
     throw new Error(detail || `Ollama responded with HTTP ${response.status}.`);
   }
-  const result = await boundedJson(response, MAX_OLLAMA_RESPONSE_BYTES, 'Ollama response is too large.') as { response?: unknown };
-  const raw = typeof result?.response === 'string' ? result.response.replace(/\0/g, '').trim() : '';
+
+  let accumulated = '';
+  await boundedLines(
+    response,
+    MAX_OLLAMA_RESPONSE_BYTES,
+    'Ollama response is too large.',
+    (line) => {
+      let parsed: { response?: unknown; error?: unknown };
+      try {
+        parsed = JSON.parse(line) as { response?: unknown; error?: unknown };
+      } catch {
+        throw new Error('Ollama returned an unreadable streaming chunk.');
+      }
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        throw new Error(parsed.error.replace(/[\u0000-\u001f]/gu, ' ').slice(0, 250));
+      }
+      if (typeof parsed.response === 'string' && parsed.response) {
+        const cleaned = parsed.response.replace(/\0/g, '');
+        if (accumulated.length < 100_000) {
+          accumulated = (accumulated + cleaned).slice(0, 100_000);
+          input.onChunk?.(accumulated);
+        }
+      }
+    },
+    signal,
+  );
+  const raw = accumulated.trim();
   if (!raw) throw new Error('The model returned an empty answer.');
   return parseAndVerifyCitations(raw, input.passages);
 }
