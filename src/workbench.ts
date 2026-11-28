@@ -27,7 +27,8 @@ import {
   type WorkspaceTrustDescriptor,
   type WorkspaceTrustState,
 } from './tool-broker';
-import { MAX_WORKSPACE_ROOTS, createWorkspaceEntry, listWorkspaceDirectory, readWorkspaceFile, pickWorkspace, rankWorkspaceFiles, searchWorkspace, walkWorkspace, validateNewEntryName, type DirectoryListing, type NewWorkspaceEntryKind, type SearchResult, type WalkProgress, type WorkspaceDirectory, type WorkspaceFile } from './workspace';
+import { MAX_WORKSPACE_ROOTS, MAX_SEARCH_RESULTS, createWorkspaceEntry, listWorkspaceDirectory, readWorkspaceFile, pickWorkspace, rankWorkspaceFiles, searchOpenDocuments, searchWorkspace, walkWorkspace, validateNewEntryName, type DirectoryListing, type NewWorkspaceEntryKind, type OpenSearchDocument, type SearchScope, type UnifiedSearchResult, type WorkspaceDirectory, type WorkspaceFile } from './workspace';
+import { applyWorkspaceReplacePlan, planWorkspaceReplace, type PlannedFileReplace, type WorkspaceReplacePlan } from './workspace-replace';
 
 import type { WorkbenchCommand } from './services/types';
 
@@ -69,6 +70,12 @@ export interface WorkbenchHost {
   /** Notify the host after a workspace change or successful folder write. */
   onIndexChanged(workspaceChanged?: boolean): void;
   listOpenDocuments(): OpenDocument[];
+  openDocumentsForSearch?(): OpenSearchDocument[];
+  switchDocumentAndGoTo?(id: string, line: number, column?: number): void;
+  openTabStateForFile?(entry: WorkspaceFile): Promise<'dirty' | 'clean' | 'none'> | 'dirty' | 'clean' | 'none';
+  applyOpenReplace?(docId: string, expectedRevision: number, nextText: string): Promise<void> | void;
+  writeReplacedWorkspaceFile?(entry: WorkspaceFile, bytes: Uint8Array, expectedHash?: string): Promise<void>;
+  syncCleanOpenFile?(entry: WorkspaceFile, bytes: Uint8Array, nextText: string, expectedHash?: string): Promise<void> | void;
   recentPaths(): string[];
   switchDocument(id: string): void;
 }
@@ -86,6 +93,7 @@ export const COMMANDS: { label: string; action: string; shortcut?: string }[] = 
   { label: 'Manage workspace trust', action: 'workspace-trust' },
   { label: 'Quick open', action: 'quick-open', shortcut: 'Ctrl+P' },
   { label: 'Find in folder', action: 'find-files', shortcut: 'Ctrl+Shift+F' },
+  { label: 'Find across open tabs and folders', action: 'find-all' },
   { label: 'Go to line', action: 'goto-line', shortcut: 'Ctrl+G' },
   { label: 'Find in current file', action: 'find', shortcut: 'Ctrl+F' },
   { label: 'Replace in current file', action: 'replace', shortcut: 'Ctrl+H' },
@@ -105,7 +113,12 @@ export const COMMANDS: { label: string; action: string; shortcut?: string }[] = 
   { label: 'AI actions on selection', action: 'ai-actions' },
   { label: 'Ask this document', action: 'ai-ask', shortcut: 'Ctrl+Shift+A' },
   { label: 'Review pasted change', action: 'review-change' },
+  { label: 'Compare tabs or saved version', action: 'compare-files' },
   { label: 'Arena and change review', action: 'arena' },
+  { label: 'Close other tabs', action: 'close-other-tabs' },
+  { label: 'Close tabs to the right', action: 'close-tabs-right' },
+  { label: 'Move tab left', action: 'move-tab-left' },
+  { label: 'Move tab right', action: 'move-tab-right' },
   { label: 'Toggle sidebar', action: 'sidebar', shortcut: 'Ctrl+B' },
   { label: 'Toggle word wrap', action: 'wrap', shortcut: 'Alt+Z' },
   { label: 'Toggle Markdown preview', action: 'preview-markdown' },
@@ -144,6 +157,9 @@ export class Workbench {
   private createTarget: { root: WorkspaceRootState; parent: WorkspaceDirectory } | null = null;
   private creating = false;
   private searchController: AbortController | null = null;
+  private searchScope: SearchScope = 'files';
+  private replacePlan: WorkspaceReplacePlan | null = null;
+  private replacing = false;
   private quickController: AbortController | null = null;
   private quickItems: QuickItem[] = [];
   private quickGeneration = 0;
@@ -170,6 +186,7 @@ export class Workbench {
       case 'add-folder': await this.openFolder(true); return true;
       case 'workspace-trust': this.showWorkspaceTrust(); return true;
       case 'find-files': this.showSearch(); return true;
+      case 'find-all': this.showSearch('both'); return true;
       case 'quick-open': this.showQuickOpen(); return true;
       case 'goto-line': this.showGoto(); return true;
       case 'command-palette': this.showCommands(); return true;
@@ -211,6 +228,9 @@ export class Workbench {
 
   private invalidateWorkspaceSearch(message: string): void {
     this.searchController?.abort(); this.searchController = null;
+    this.replacePlan = null;
+    $('#workspace-search-pane').hidden = false;
+    $('#workspace-replace-review').hidden = true;
     $('#workspace-search-run').removeAttribute('disabled'); $('#workspace-search-cancel').hidden = true;
     $('#workspace-search-results').replaceChildren(); $('#workspace-search-issues').hidden = true;
     $('#workspace-search-status').textContent = message;
@@ -508,60 +528,165 @@ export class Workbench {
     finally { this.creating = false; $<HTMLButtonElement>('#workspace-create-submit').disabled = false; $<HTMLButtonElement>('#workspace-create-cancel').disabled = false; }
   }
 
-  private showSearch(): void {
-    if (!this.roots.length) { this.host.toast('Open a folder before searching its files.'); return; }
+  private setSearchScope(scope: SearchScope): void {
+    this.searchScope = scope;
+    for (const candidate of ['files', 'open', 'both'] as const) {
+      $(`#workspace-scope-${candidate}`).setAttribute('aria-pressed', String(candidate === scope));
+    }
+    const runBtn = $('#workspace-search-run');
+    runBtn.textContent = scope === 'open' ? 'Search open tabs' : scope === 'both' ? 'Search all' : 'Search folder';
+    if (scope === 'open') {
+      $('#workspace-search-status').textContent = 'Search all open editor tabs, including unsaved changes.';
+    } else if (scope === 'both') {
+      $('#workspace-search-status').textContent = this.roots.length
+        ? `Search open tabs and saved files across ${this.roots.length} selected folder(s).`
+        : 'No folder open; search will scan open tabs until you open a folder.';
+    } else {
+      $('#workspace-search-status').textContent = this.roots.length === 1
+        ? `Search saved files in ${this.roots[0].folder.name}.`
+        : this.roots.length > 1
+          ? `Search saved files in ${this.roots.length} selected folders.`
+          : 'Open a folder first, or switch scope to Open tabs.';
+    }
+  }
+
+  private showSearch(preferredScope?: SearchScope): void {
+    const scope: SearchScope = preferredScope
+      ? (preferredScope === 'both' && !this.roots.length ? 'open' : preferredScope)
+      : (this.roots.length ? 'files' : 'open');
+    $('#workspace-search-pane').hidden = false;
+    $('#workspace-replace-review').hidden = true;
+    this.replacePlan = null;
+    this.setSearchScope(scope);
     this.show('workspace-search-dialog');
-    $('#workspace-search-status').textContent = this.roots.length === 1
-      ? `Search saved files in ${this.roots[0].folder.name}.` : `Search saved files in ${this.roots.length} selected folders.`;
     $<HTMLInputElement>('#workspace-query').focus();
   }
 
-  private showSearchIssueList(progress: WalkProgress): void {
+  private showSearchIssueList(issues: readonly string[]): void {
     const details = $<HTMLDetailsElement>('#workspace-search-issues');
     const list = $('#workspace-search-issues-list'); list.replaceChildren();
-    details.hidden = progress.issues.length === 0;
-    for (const issue of progress.issues) { const item = element('li'); item.textContent = issue; list.append(item); }
+    details.hidden = issues.length === 0;
+    for (const issue of issues) { const item = element('li'); item.textContent = issue; list.append(item); }
   }
 
-  private addSearchResult(result: SearchResult): void {
+  private addUnifiedSearchResult(result: UnifiedSearchResult): void {
     const button = element('button', 'result-row'); button.type = 'button';
-    const root = this.roots.find((item) => item.folder === result.root);
-    const prefix = root && this.roots.length > 1 ? `${this.rootLabel(root)}/` : '';
-    const heading = element('strong'); heading.textContent = `${prefix}${result.file.relative}:${result.line}:${result.column}`;
+    const header = element('div', 'result-row-head');
+    const heading = element('strong');
+    let locationText = `${result.label}:${result.line}:${result.column}`;
+    if (result.source === 'file' && result.root && result.file) {
+      const root = this.roots.find((item) => item.folder === result.root);
+      const prefix = root && this.roots.length > 1 ? `${this.rootLabel(root)}/` : '';
+      locationText = `${prefix}${result.file.relative}:${result.line}:${result.column}`;
+    }
+    heading.textContent = locationText;
+    const badge = element('span', 'result-badge');
+    badge.textContent = result.source === 'open'
+      ? (result.dirty ? 'Unsaved tab' : 'Open tab')
+      : (result.staleDisk ? 'Saved file · tab edited' : 'Saved file');
+    header.append(heading, badge);
     const preview = element('small'); preview.textContent = result.preview;
-    button.append(heading, preview);
+    button.append(header, preview);
     button.addEventListener('click', () => {
       this.searchController?.abort();
       $<HTMLDialogElement>('#workspace-search-dialog').close();
-      void this.host.openWorkspaceFile(result.file, result.line, result.column);
+      if (result.source === 'open' && result.docId) {
+        if (this.host.switchDocumentAndGoTo) this.host.switchDocumentAndGoTo(result.docId, result.line, result.column);
+        else { this.host.switchDocument(result.docId); this.host.goToLine(result.line, result.column); }
+      } else if (result.file) {
+        void this.host.openWorkspaceFile(result.file, result.line, result.column);
+      }
     });
     $('#workspace-search-results').append(button);
   }
 
   private async runSearch(): Promise<void> {
     const folders = this.roots.map((root) => root.folder);
-    if (!folders.length) { this.host.toast('Open a folder before searching its files.'); return; }
+    const scope = this.searchScope;
+    if (scope === 'files' && !folders.length) {
+      $('#workspace-search-status').textContent = 'Open a folder first, or switch scope to Open tabs.';
+      return;
+    }
     this.searchController?.abort();
     const controller = new AbortController(); this.searchController = controller;
     const generation = this.folderGeneration;
+    const query = $<HTMLInputElement>('#workspace-query').value;
+    const extensions = $<HTMLInputElement>('#workspace-filter').value;
+    const caseSensitive = $<HTMLInputElement>('#workspace-case').checked;
+    const regex = $<HTMLInputElement>('#workspace-regex').checked;
+    $('#workspace-search-pane').hidden = false;
+    $('#workspace-replace-review').hidden = true;
     $('#workspace-search-results').replaceChildren(); $('#workspace-search-issues').hidden = true;
     $('#workspace-search-run').setAttribute('disabled', ''); $('#workspace-search-cancel').hidden = false;
-    $('#workspace-search-status').textContent = 'Searching saved files locally…';
+    $('#workspace-search-status').textContent = scope === 'open' ? 'Searching open tabs…' : 'Searching locally…';
     try {
-      const result = await searchWorkspace(folders, {
-        query: $<HTMLInputElement>('#workspace-query').value,
-        extensions: $<HTMLInputElement>('#workspace-filter').value,
-        caseSensitive: $<HTMLInputElement>('#workspace-case').checked,
-        signal: controller.signal,
-        onResult: (item) => { if (generation === this.folderGeneration && !controller.signal.aborted) this.addSearchResult(item); },
-        onProgress: (progress) => {
-          if (this.searchController === controller && !controller.signal.aborted) $('#workspace-search-status').textContent = `Searching… ${progress.files} file(s) considered, ${progress.skipped} skipped.`;
-        },
-      });
+      let totalMatches = 0;
+      let totalFiles = 0;
+      let totalSkipped = 0;
+      let truncated = false;
+      const issues: string[] = [];
+
+      if (scope === 'open' || scope === 'both') {
+        const docs = this.host.openDocumentsForSearch?.() ?? [];
+        const openSummary = searchOpenDocuments(docs, {
+          query,
+          extensions,
+          caseSensitive,
+          regex,
+          signal: controller.signal,
+          limit: MAX_SEARCH_RESULTS,
+          onResult: (item) => {
+            if (!controller.signal.aborted) this.addUnifiedSearchResult(item);
+          },
+        });
+        totalMatches += openSummary.matches;
+        totalFiles += openSummary.files;
+        totalSkipped += openSummary.skipped;
+        if (openSummary.truncated) truncated = true;
+        issues.push(...openSummary.issues);
+      }
+
+      if (!controller.signal.aborted && !truncated && (scope === 'files' || scope === 'both') && folders.length > 0) {
+        const result = await searchWorkspace(folders, {
+          query,
+          extensions,
+          caseSensitive,
+          regex,
+          signal: controller.signal,
+          onResult: (item) => {
+            if (generation !== this.folderGeneration || controller.signal.aborted) return;
+            if (totalMatches >= MAX_SEARCH_RESULTS) { truncated = true; controller.abort(); return; }
+            totalMatches++;
+            const state = this.host.openTabStateForFile?.(item.file);
+            const staleDisk = state === 'dirty';
+            this.addUnifiedSearchResult({
+              source: 'file',
+              root: item.root,
+              file: item.file,
+              label: item.file.relative,
+              staleDisk,
+              line: item.line,
+              column: item.column,
+              preview: item.preview,
+            });
+          },
+          onProgress: (progress) => {
+            if (this.searchController === controller && !controller.signal.aborted) {
+              $('#workspace-search-status').textContent = `Searching… ${totalFiles + progress.files} item(s) considered, ${totalSkipped + progress.skipped} skipped.`;
+            }
+          },
+        });
+        totalFiles += result.files;
+        totalSkipped += result.skipped;
+        if (result.truncated) truncated = true;
+        issues.push(...result.issues);
+      }
       if (this.searchController !== controller) return;
-      const state = result.cancelled ? 'Cancelled' : result.truncated ? 'Stopped at a safety limit' : 'Finished';
-      $('#workspace-search-status').textContent = `${state}: ${result.matches} matching line(s), ${result.files} file(s) considered, ${result.skipped} item(s) skipped. Search covers saved files only.`;
-      this.showSearchIssueList(result);
+      const cancelled = controller.signal.aborted && !truncated;
+      const state = cancelled ? 'Cancelled' : truncated ? 'Stopped at a safety limit' : 'Finished';
+      const scopeLabel = scope === 'open' ? 'Open tabs only.' : scope === 'both' ? 'Covers open tabs and saved files.' : 'Search covers saved files only.';
+      $('#workspace-search-status').textContent = `${state}: ${totalMatches} matching line(s), ${totalFiles} file(s) considered, ${totalSkipped} item(s) skipped. ${scopeLabel}`;
+      this.showSearchIssueList(issues);
     } catch (error) {
       if (this.searchController === controller) $('#workspace-search-status').textContent = this.error(error);
     } finally {
@@ -569,6 +694,175 @@ export class Workbench {
         this.searchController = null;
         $('#workspace-search-run').removeAttribute('disabled'); $('#workspace-search-cancel').hidden = true;
       }
+    }
+  }
+
+  private renderReplaceDiff(container: HTMLElement, item: PlannedFileReplace): void {
+    if (!item.diff) {
+      container.textContent = 'Diff preview is unavailable for this file size/complexity. Replacement applies to matched lines only.';
+      return;
+    }
+    let lines = 0;
+    for (const change of item.diff) {
+      const chunks = change.value.split(/(?<=\n)/u);
+      for (const line of chunks) {
+        if (!line) continue;
+        if (lines++ >= 120) break;
+        const span = element('span', change.added ? 'diff-added' : change.removed ? 'diff-removed' : 'diff-same');
+        span.textContent = `${change.added ? '+' : change.removed ? '−' : ' '} ${line.replace(/\n$/u, '')}`;
+        container.append(span);
+      }
+      if (lines >= 120) break;
+    }
+    if (lines >= 120) {
+      const note = element('span', 'diff-same');
+      note.textContent = '… diff preview truncated at 120 lines';
+      container.append(note);
+    }
+  }
+
+  private async previewWorkspaceReplace(): Promise<void> {
+    if (this.replacing) return;
+    const folders = this.roots.map((root) => root.folder);
+    const scope = this.searchScope;
+    if (scope === 'files' && !folders.length) {
+      $('#workspace-search-status').textContent = 'Open a folder first, or switch scope to Open tabs.';
+      return;
+    }
+    this.searchController?.abort();
+    const controller = new AbortController();
+    this.searchController = controller;
+    $('#workspace-search-run').setAttribute('disabled', '');
+    $('#workspace-search-cancel').hidden = false;
+    $('#workspace-search-status').textContent = 'Building per-file replacement preview (nothing modified)…';
+    try {
+      const plan = await planWorkspaceReplace({
+        query: $<HTMLInputElement>('#workspace-query').value,
+        replacement: $<HTMLInputElement>('#workspace-replace').value,
+        extensions: $<HTMLInputElement>('#workspace-filter').value,
+        caseSensitive: $<HTMLInputElement>('#workspace-case').checked,
+        regex: $<HTMLInputElement>('#workspace-regex').checked,
+        scope,
+        roots: folders,
+        openDocs: this.host.openDocumentsForSearch?.() ?? [],
+        openTabStateForFile: (entry) => this.host.openTabStateForFile?.(entry) ?? 'none',
+        signal: controller.signal,
+        onProgress: ({ considered, matchedFiles }) => {
+          if (this.searchController === controller && !controller.signal.aborted) {
+            $('#workspace-search-status').textContent = `Scanning ${considered} file(s)… ${matchedFiles} file(s) with changes so far.`;
+          }
+        },
+      });
+      if (this.searchController !== controller) return;
+      if (plan.cancelled) {
+        $('#workspace-search-status').textContent = 'Replacement preview cancelled. Nothing was modified.';
+        return;
+      }
+      if (!plan.items.length) {
+        $('#workspace-search-status').textContent = `No matches to replace across ${plan.filesConsidered} file(s).`;
+        this.showSearchIssueList(plan.skippedIssues);
+        return;
+      }
+      this.replacePlan = plan;
+      this.renderReplaceReview(plan);
+    } catch (error) {
+      if (this.searchController === controller) $('#workspace-search-status').textContent = this.error(error);
+    } finally {
+      if (this.searchController === controller) {
+        this.searchController = null;
+        $('#workspace-search-run').removeAttribute('disabled');
+        $('#workspace-search-cancel').hidden = true;
+      }
+    }
+  }
+
+  private renderReplaceReview(plan: WorkspaceReplacePlan): void {
+    $('#workspace-search-pane').hidden = true;
+    $('#workspace-replace-review').hidden = false;
+    const list = $('#workspace-replace-list');
+    list.replaceChildren();
+    const openCount = plan.items.filter((item) => item.kind === 'open').length;
+    const diskCount = plan.items.filter((item) => item.kind === 'file').length;
+    $('#workspace-replace-summary').textContent = `Previewing ${plan.totalReplacements} replacement(s) across ${plan.items.length} file(s) (${openCount} open tab, ${diskCount} saved file)${plan.truncated ? ' (safety limit reached)' : ''}. Nothing has been changed yet.`;
+    for (const item of plan.items) {
+      const card = element('article', 'replace-card');
+      const header = element('div', 'replace-card-header');
+      const label = element('label');
+      const checkbox = element('input') as HTMLInputElement;
+      checkbox.type = 'checkbox';
+      checkbox.checked = true;
+      checkbox.dataset.replaceKey = item.key;
+      const nameSpan = element('span');
+      nameSpan.textContent = item.label;
+      label.append(checkbox, nameSpan);
+      const meta = element('span', 'replace-card-meta');
+      const kindLabel = item.kind === 'open' ? 'Open tab (undoable)' : 'Saved file (writes atomically)';
+      const deltaLabel = item.diffSummary.addedLines !== null
+        ? `+${item.diffSummary.addedLines}/−${item.diffSummary.removedLines}`
+        : 'diff unavailable';
+      meta.textContent = `${kindLabel} · ${item.replacements} match(es) · ${deltaLabel}`;
+      header.append(label, meta);
+      const diffBox = element('pre', 'review-diff');
+      this.renderReplaceDiff(diffBox, item);
+      card.append(header, diffBox);
+      list.append(card);
+    }
+    const skippedDetails = $<HTMLDetailsElement>('#workspace-replace-skipped');
+    const skippedList = $('#workspace-replace-skipped-list');
+    skippedList.replaceChildren();
+    skippedDetails.hidden = plan.skippedIssues.length === 0;
+    for (const note of plan.skippedIssues) {
+      const li = element('li'); li.textContent = note; skippedList.append(li);
+    }
+    this.updateReplaceApplyState();
+  }
+
+  private updateReplaceApplyState(): void {
+    const count = document.querySelectorAll<HTMLInputElement>('#workspace-replace-list input[type="checkbox"]:checked').length;
+    const applyBtn = $<HTMLButtonElement>('#workspace-replace-apply');
+    applyBtn.disabled = count === 0 || this.replacing;
+    applyBtn.textContent = count > 0 ? `Apply to ${count} file(s)` : 'Select files to apply';
+  }
+
+  private async applyWorkspaceReplace(): Promise<void> {
+    const plan = this.replacePlan;
+    if (!plan || this.replacing) return;
+    const checked = new Set(
+      Array.from(document.querySelectorAll<HTMLInputElement>('#workspace-replace-list input[type="checkbox"]:checked'))
+        .map((box) => box.dataset.replaceKey || '')
+        .filter(Boolean),
+    );
+    if (!checked.size) return;
+    this.replacing = true;
+    $<HTMLButtonElement>('#workspace-replace-apply').disabled = true;
+    $<HTMLButtonElement>('#workspace-replace-back').disabled = true;
+    $('#workspace-replace-summary').textContent = 'Applying checked replacements…';
+    try {
+      const outcome = await applyWorkspaceReplacePlan(plan, checked, {
+        applyOpenReplace: (docId, expectedRevision, nextText) => this.host.applyOpenReplace?.(docId, expectedRevision, nextText),
+        writeDiskReplace: async (item, bytes) => {
+          if (!item.file || !this.host.writeReplacedWorkspaceFile) throw new Error('Disk write handler unavailable.');
+          await this.host.writeReplacedWorkspaceFile(item.file, bytes, item.expectedHash);
+        },
+        syncCleanOpenFile: async (item, bytes, nextText) => {
+          if (item.file && this.host.syncCleanOpenFile) await this.host.syncCleanOpenFile(item.file, bytes, nextText, item.expectedHash);
+        },
+      });
+      if (outcome.wroteDiskFiles) this.host.onIndexChanged();
+      this.replacePlan = null;
+      $('#workspace-replace-review').hidden = true;
+      $('#workspace-search-pane').hidden = false;
+      $('#workspace-search-results').replaceChildren();
+      this.showSearchIssueList(outcome.failed);
+      const summary = `Applied ${outcome.appliedReplacements} replacement(s) across ${outcome.appliedFiles} file(s)${outcome.failed.length ? `; ${outcome.failed.length} failed` : ''}.`;
+      $('#workspace-search-status').textContent = summary;
+      this.host.toast(summary);
+    } catch (error) {
+      $('#workspace-replace-summary').textContent = this.error(error);
+    } finally {
+      this.replacing = false;
+      $<HTMLButtonElement>('#workspace-replace-apply').disabled = false;
+      $<HTMLButtonElement>('#workspace-replace-back').disabled = false;
     }
   }
 
@@ -1446,14 +1740,36 @@ export class Workbench {
     $('#workspace-create-dialog').addEventListener('cancel', (event) => { if (this.creating) event.preventDefault(); });
     $('#workspace-create-dialog').addEventListener('close', () => { this.createTarget = null; });
     $('#workspace-search-run').addEventListener('click', () => { void this.runSearch(); });
+    $('#workspace-replace-preview').addEventListener('click', () => { void this.previewWorkspaceReplace(); });
+    $('#workspace-replace-back').addEventListener('click', () => {
+      if (this.replacing) return;
+      this.replacePlan = null;
+      $('#workspace-replace-review').hidden = true;
+      $('#workspace-search-pane').hidden = false;
+      $<HTMLInputElement>('#workspace-query').focus();
+    });
+    $('#workspace-replace-apply').addEventListener('click', () => { void this.applyWorkspaceReplace(); });
+    $('#workspace-replace-list').addEventListener('change', () => this.updateReplaceApplyState());
     $('#workspace-search-cancel').addEventListener('click', () => this.searchController?.abort());
-    for (const id of ['#workspace-query', '#workspace-filter', '#workspace-case']) {
-      $(id).addEventListener(id === '#workspace-case' ? 'change' : 'input', () => {
+    for (const candidate of ['files', 'open', 'both'] as const) {
+      $(`#workspace-scope-${candidate}`).addEventListener('click', () => {
+        this.invalidateWorkspaceSearch('');
+        this.setSearchScope(candidate);
+      });
+    }
+    for (const id of ['#workspace-query', '#workspace-filter', '#workspace-case', '#workspace-regex']) {
+      $(id).addEventListener((id === '#workspace-case' || id === '#workspace-regex') ? 'change' : 'input', () => {
         this.invalidateWorkspaceSearch('Search changed. Run the search again for current results.');
       });
     }
     $('#workspace-query').addEventListener('keydown', (event) => { if ((event as KeyboardEvent).key === 'Enter') { event.preventDefault(); void this.runSearch(); } });
-    $('#workspace-search-dialog').addEventListener('close', () => this.searchController?.abort());
+    $('#workspace-search-dialog').addEventListener('cancel', (event) => { if (this.replacing) event.preventDefault(); });
+    $('#workspace-search-dialog').addEventListener('close', () => {
+      this.searchController?.abort();
+      if (!this.replacing) this.replacePlan = null;
+      $('#workspace-search-pane').hidden = false;
+      $('#workspace-replace-review').hidden = true;
+    });
     $('#move-note-source').addEventListener('change', () => {
       const idx = Number($<HTMLSelectElement>('#move-note-source').value);
       const selected = this.moveNotes[idx];

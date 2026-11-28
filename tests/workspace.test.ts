@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_DIRECTORY_ENTRIES, MAX_SEARCH_FILE_BYTES, MAX_SEARCH_RESULTS, MAX_WORKSPACE_ROOTS, listWorkspaceDirectory, matchesFileFilters, parseFileFilters, rankWorkspaceFiles, readWorkspaceFile, searchWorkspace, validateNewEntryName, walkWorkspace, type SearchResult, type WorkspaceDirectory, type WorkspaceFile } from '../src/workspace';
+import { MAX_DIRECTORY_ENTRIES, MAX_SEARCH_FILE_BYTES, MAX_SEARCH_RESULTS, MAX_WORKSPACE_ROOTS, compileSearchMatcher, listWorkspaceDirectory, matchesFileFilters, parseFileFilters, rankWorkspaceFiles, readWorkspaceFile, replaceInText, searchOpenDocuments, searchWorkspace, validateNewEntryName, walkWorkspace, type SearchResult, type WorkspaceDirectory, type WorkspaceFile } from '../src/workspace';
 
 type MockHandle = { kind: 'file' | 'directory'; name: string; [key: string]: unknown };
 function file(name: string, text: string | Uint8Array): MockHandle {
@@ -143,5 +143,55 @@ describe('folder browsing and bounded saved-file search', () => {
     await expect(search(folder, 'a\nb')).rejects.toThrow(/single-line/);
     const entry = (await listWorkspaceDirectory(root([file('small.txt', 'abc')]))).entries[0] as WorkspaceFile;
     await expect(readWorkspaceFile(entry, 2)).rejects.toThrow(/limit/);
+  });
+
+  it('supports bounded regular-expression search, capture replacement, and open-buffer search', async () => {
+    const folder = root([
+      file('notes.md', 'TODO(12): alpha\r\ntodo(99): beta\r\n'),
+    ]);
+    const regexHits: SearchResult[] = [];
+    const progress = await searchWorkspace(folder, {
+      query: 'todo\\((\\d+)\\)',
+      caseSensitive: false,
+      regex: true,
+      extensions: '',
+      onResult: (item) => regexHits.push(item),
+    });
+    expect(progress.matches).toBe(2);
+    expect(regexHits.map((item) => `${item.line}:${item.column}`)).toEqual(['1:1', '2:1']);
+
+    await expect(searchWorkspace(folder, {
+      query: '([unclosed',
+      caseSensitive: false,
+      regex: true,
+      extensions: '',
+      onResult: () => {},
+    })).rejects.toThrow(/valid regular expression/);
+
+    // Zero-length regexes never loop infinitely and expand capture groups cleanly.
+    const matcher = compileSearchMatcher('todo\\((\\d+)\\)', { caseSensitive: false, regex: true });
+    expect(replaceInText('TODO(12): alpha\r\n', matcher, 'TASK[$1]')).toEqual({
+      nextText: 'TASK[12]: alpha\r\n',
+      replacements: 1,
+    });
+    const zeroLen = compileSearchMatcher('a*', { caseSensitive: true, regex: true });
+    expect(replaceInText('bb', zeroLen, 'x').replacements).toBe(3);
+
+    const openHits: string[] = [];
+    const openSummary = searchOpenDocuments(
+      [
+        { id: '1', name: 'draft.md', displayPath: 'draft.md', path: null, dirty: true, revision: 1, text: 'alpha\nTODO(7)\n' },
+        { id: '2', name: 'skip.ts', displayPath: 'skip.ts', path: null, dirty: false, revision: 1, text: 'TODO(8)\n' },
+      ],
+      {
+        query: 'todo\\(\\d+\\)',
+        caseSensitive: false,
+        regex: true,
+        extensions: '.md',
+        onResult: (hit) => openHits.push(`${hit.source}:${hit.label}:${hit.line}:${hit.dirty}`),
+      },
+    );
+    expect(openSummary.matches).toBe(1);
+    expect(openHits).toEqual(['open:draft.md:2:true']);
   });
 });

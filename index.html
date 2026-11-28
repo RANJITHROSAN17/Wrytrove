@@ -29,7 +29,7 @@
         <button data-action="new" role="menuitem">New file <kbd>Ctrl N</kbd></button><button data-action="open" role="menuitem">Open files… <kbd>Ctrl O</kbd></button><button data-action="open-folder" role="menuitem">Open folder…</button><button data-action="add-folder" role="menuitem">Add folder to workspace…</button><button data-action="workspace-trust" role="menuitem">Manage workspace trust…</button><button data-action="quick-open" role="menuitem">Quick open… <kbd>Ctrl P</kbd></button><span class="menu-divider"></span><button data-action="save" role="menuitem">Save <kbd>Ctrl S</kbd></button><button data-action="save-as" role="menuitem">Save as… <kbd>Ctrl Shift S</kbd></button><span class="menu-divider"></span><button data-action="close" role="menuitem">Close tab <kbd>Ctrl W</kbd></button>
       </div></div>
       <div class="menu-wrap"><button class="menu-trigger" data-menu="edit" aria-haspopup="menu" aria-expanded="false">Edit</button><div class="menu" data-menu-panel="edit" role="menu" hidden>
-        <button data-action="undo" role="menuitem">Undo <kbd>Ctrl Z</kbd></button><button data-action="redo" role="menuitem">Redo <kbd>Ctrl Y</kbd></button><span class="menu-divider"></span><button data-action="find" role="menuitem">Find <kbd>Ctrl F</kbd></button><button data-action="replace" role="menuitem">Replace <kbd>Ctrl H</kbd></button><button data-action="find-files" role="menuitem">Find in folder… <kbd>Ctrl Shift F</kbd></button><button data-action="goto-line" role="menuitem">Go to line… <kbd>Ctrl G</kbd></button><button data-action="select-all" role="menuitem">Select all <kbd>Ctrl A</kbd></button><span class="menu-divider"></span><button data-action="review-change" role="menuitem">Review pasted change…</button><button data-action="ai-ask" role="menuitem">Ask this document… <kbd>Ctrl Shift A</kbd></button><button data-action="arena" role="menuitem">Arena…</button>
+        <button data-action="undo" role="menuitem">Undo <kbd>Ctrl Z</kbd></button><button data-action="redo" role="menuitem">Redo <kbd>Ctrl Y</kbd></button><span class="menu-divider"></span><button data-action="find" role="menuitem">Find <kbd>Ctrl F</kbd></button><button data-action="replace" role="menuitem">Replace <kbd>Ctrl H</kbd></button><button data-action="find-files" role="menuitem">Find in folder… <kbd>Ctrl Shift F</kbd></button><button data-action="find-all" role="menuitem">Find across tabs &amp; files…</button><button data-action="goto-line" role="menuitem">Go to line… <kbd>Ctrl G</kbd></button><button data-action="select-all" role="menuitem">Select all <kbd>Ctrl A</kbd></button><span class="menu-divider"></span><button data-action="review-change" role="menuitem">Review pasted change…</button><button data-action="compare-files" role="menuitem">Compare tabs or saved version…</button><button data-action="ai-ask" role="menuitem">Ask this document… <kbd>Ctrl Shift A</kbd></button><button data-action="arena" role="menuitem">Arena…</button>
         <span class="menu-divider"></span><button data-action="bold" role="menuitem">Bold <kbd>Ctrl B</kbd></button><button data-action="italic" role="menuitem">Italic <kbd>Ctrl I</kbd></button><button data-action="link" role="menuitem">Link <kbd>Ctrl K</kbd></button><button data-action="smart-typography" role="menuitem">Smart quotes in selection</button>
         <span class="menu-divider"></span><button data-action="line-duplicate" role="menuitem">Duplicate line <kbd>Ctrl Shift D</kbd></button><button data-action="line-delete" role="menuitem">Delete line <kbd>Ctrl Shift K</kbd></button><button data-action="line-sort" role="menuitem">Sort selected lines</button>
       </div></div>
@@ -230,10 +230,29 @@
   <div class="modal-actions"><button id="workspace-create-cancel" data-close-dialog="workspace-create-dialog">Cancel</button><button id="workspace-create-submit" class="primary">Create</button></div>
 </dialog>
 <dialog id="workspace-search-dialog" class="modal wide-modal" aria-labelledby="workspace-search-title">
-  <div class="modal-header"><div><span class="eyebrow">LOCAL FOLDER SEARCH</span><h2 id="workspace-search-title">Find in files</h2></div><button class="icon-button" data-close-dialog="workspace-search-dialog" aria-label="Close folder search" data-icon="close"></button></div>
-  <p class="modal-intro">Searches saved files in all selected folders—not unsaved editor changes. Common generated and version-control folders are skipped; search is bounded. No files are changed.</p>
-  <div class="search-controls"><label>Folder search query<input id="workspace-query" class="input" placeholder="Text to find" maxlength="256" autocomplete="off"></label><label>Include files <span class="optional">optional</span><input id="workspace-filter" class="input" placeholder=".ts, *.md, README.md" autocomplete="off"></label><label class="check-label"><input id="workspace-case" type="checkbox"> Case-sensitive</label><div class="search-buttons"><button class="primary-action" id="workspace-search-run">Search folder</button><button class="text-button" id="workspace-search-cancel" hidden>Cancel search</button></div></div>
-  <p class="dialog-status" id="workspace-search-status" role="status" aria-live="polite">Choose a folder to search.</p><div class="search-results" id="workspace-search-results" aria-label="Folder search results"></div><details id="workspace-search-issues" hidden><summary>Skipped items and errors</summary><ul id="workspace-search-issues-list"></ul></details>
+  <div class="modal-header"><div><span class="eyebrow">UNIFIED SEARCH &amp; REVIEWABLE REPLACE</span><h2 id="workspace-search-title">Find in files</h2></div><button class="icon-button" data-close-dialog="workspace-search-dialog" aria-label="Close folder search" data-icon="close"></button></div>
+  <p class="modal-intro" id="workspace-search-intro">Search open tabs, saved files in your selected folders, or both. Common generated and version-control folders are skipped; search and replacement previews are bounded and write nothing until you apply checked changes.</p>
+  <div id="workspace-search-pane">
+    <div class="search-scope-bar" role="group" aria-label="Search scope">
+      <button type="button" class="scope-chip" id="workspace-scope-files" data-search-scope="files" aria-pressed="true">Saved files</button>
+      <button type="button" class="scope-chip" id="workspace-scope-open" data-search-scope="open" aria-pressed="false">Open tabs</button>
+      <button type="button" class="scope-chip" id="workspace-scope-both" data-search-scope="both" aria-pressed="false">Both</button>
+    </div>
+    <div class="search-controls">
+      <label>Folder search query<input id="workspace-query" class="input" placeholder="Text or regular expression to find" maxlength="256" autocomplete="off"></label>
+      <label>Include files <span class="optional">optional</span><input id="workspace-filter" class="input" placeholder=".ts, *.md, README.md" autocomplete="off"></label>
+      <label class="workspace-replace-field">Replace with <span class="optional">optional</span><input id="workspace-replace" class="input" placeholder="Replacement text (previewed before applying)" maxlength="50000" autocomplete="off" spellcheck="false"></label>
+      <div class="search-options-row"><label class="check-label"><input id="workspace-case" type="checkbox"> Case-sensitive</label><label class="check-label"><input id="workspace-regex" type="checkbox"> Regex</label></div>
+    </div>
+    <div class="search-buttons search-buttons-row"><button class="primary-action" id="workspace-search-run">Search folder</button><button type="button" class="outline-button" id="workspace-replace-preview">Preview replace…</button><button class="text-button" id="workspace-search-cancel" hidden>Cancel search</button></div>
+    <p class="dialog-status" id="workspace-search-status" role="status" aria-live="polite">Choose a folder or switch to Open tabs to search.</p><div class="search-results" id="workspace-search-results" aria-label="Folder search results"></div><details id="workspace-search-issues" hidden><summary>Skipped items and errors</summary><ul id="workspace-search-issues-list"></ul></details>
+  </div>
+  <section id="workspace-replace-review" class="workspace-replace-review" aria-label="Review replacements" hidden>
+    <p class="dialog-status" id="workspace-replace-summary" role="status" aria-live="polite"></p>
+    <div id="workspace-replace-list" class="workspace-replace-list"></div>
+    <details id="workspace-replace-skipped" hidden><summary>Skipped files and warnings</summary><ul id="workspace-replace-skipped-list"></ul></details>
+    <div class="modal-actions"><button type="button" id="workspace-replace-back">Back to search</button><button type="button" id="workspace-replace-apply" class="primary">Apply checked replacements</button></div>
+  </section>
 </dialog>
 <dialog id="quick-dialog" class="modal list-modal" aria-labelledby="quick-title"><div class="modal-header"><div><span class="eyebrow">JUMP TO A FILE</span><h2 id="quick-title">Quick open</h2></div><button class="icon-button" data-close-dialog="quick-dialog" aria-label="Close quick open" data-icon="close"></button></div><label class="field-label" for="quick-input">Filter open, recent and folder files</label><input class="input" id="quick-input" placeholder="Type a filename or path" autocomplete="off"><p class="dialog-status" id="quick-status" role="status"></p><div class="picker-results" id="quick-results"></div></dialog>
 <dialog id="command-dialog" class="modal list-modal" aria-labelledby="command-title"><div class="modal-header"><div><span class="eyebrow">WRYTROVE COMMANDS</span><h2 id="command-title">Command palette</h2></div><button class="icon-button" data-close-dialog="command-dialog" aria-label="Close command palette" data-icon="close"></button></div><label class="field-label" for="command-input">Find an action</label><input class="input" id="command-input" placeholder="Type a command" autocomplete="off"><div class="picker-results" id="command-results"></div></dialog>
@@ -357,6 +376,29 @@
   </div>
 </dialog>
 <dialog id="open-errors-dialog" class="modal" aria-labelledby="open-errors-title"><div class="modal-header"><div><span class="eyebrow">FILE OPEN REPORT</span><h2 id="open-errors-title">Some files could not be opened</h2></div><button class="icon-button" data-close-dialog="open-errors-dialog" aria-label="Close file open report" data-icon="close"></button></div><p class="modal-intro" id="open-errors-summary"></p><ul class="open-errors-list" id="open-errors-list"></ul><div class="modal-actions"><button data-close-dialog="open-errors-dialog" class="primary">Got it</button></div></dialog>
+<dialog id="compare-dialog" class="modal review-modal" aria-labelledby="compare-title">
+  <div class="modal-header"><div><span class="eyebrow">SIDE-BY-SIDE LINE DIFF</span><h2 id="compare-title">Compare tabs or saved version</h2></div><button class="icon-button" data-close-dialog="compare-dialog" aria-label="Close comparison" data-icon="close"></button></div>
+  <p class="modal-intro">Compare any two open tabs, or compare an edited tab against its last saved version. Read-only; nothing is modified.</p>
+  <div class="compare-selectors">
+    <label>Left (baseline)<select id="compare-left" class="input" aria-label="Left comparison source"></select></label>
+    <button type="button" id="compare-swap" class="outline-button" title="Swap comparison sides" aria-label="Swap comparison sides">⇄ Swap</button>
+    <label>Right (target)<select id="compare-right" class="input" aria-label="Right comparison source"></select></label>
+  </div>
+  <div class="diff-heading">COMPARISON RESULT <span id="compare-summary" role="status" aria-live="polite">Select two sources</span></div>
+  <pre class="review-diff compare-diff" id="compare-diff" aria-label="Comparison diff"></pre>
+  <div class="modal-actions"><button type="button" data-close-dialog="compare-dialog" class="primary">Done</button></div>
+</dialog>
+<div class="menu tab-context-menu" id="tab-context-menu" role="menu" aria-label="Tab actions" hidden>
+  <button type="button" data-tab-action="close" role="menuitem">Close</button>
+  <button type="button" data-tab-action="close-others" role="menuitem">Close others</button>
+  <button type="button" data-tab-action="close-right" role="menuitem">Close to the right</button>
+  <span class="menu-divider"></span>
+  <button type="button" data-tab-action="move-left" role="menuitem">Move tab left</button>
+  <button type="button" data-tab-action="move-right" role="menuitem">Move tab right</button>
+  <span class="menu-divider"></span>
+  <button type="button" data-tab-action="copy-path" role="menuitem">Copy file path</button>
+  <button type="button" data-tab-action="compare" role="menuitem">Compare with…</button>
+</div>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 <script type="module" src="/src/main.ts"></script>
 </body>

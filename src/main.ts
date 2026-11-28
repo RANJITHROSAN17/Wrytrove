@@ -43,7 +43,8 @@ import { DocumentStore } from './services/document-store';
 import { MARKDOWN_SAMPLE, PYTHON_SAMPLE } from './samples';
 import { icon } from './icons';
 import { makeReviewTarget, reviewTargetIsCurrent, type ReviewTarget } from './change-review';
-import { readWorkspaceFile, type WorkspaceFile } from './workspace';
+import { readWorkspaceFile, type OpenSearchDocument, type WorkspaceFile } from './workspace';
+import { buildCompareSources, computeCompareView, moveTabStep, reorderTabs, tabsToCloseOthers, tabsToCloseRight, type CompareSourceOption } from './tab-ops';
 import { Workbench } from './workbench';
 import { MarkdownPreview } from './markdown-preview';
 import { DictationEngine, LOCAL_SPEECH_ENDPOINTS, defaultDictationDependencies, joinDictatedText, normalizeChunkMs, normalizeSpeechLanguage, remapDictatedSpan, speechEndpoint, type DictationStatus } from './dictation';
@@ -202,6 +203,10 @@ class WrytroveApp {
   private captureInFlight = false;
   private noteSubmitInFlight = false;
   private noteDialogKind: 'daily' | 'template' = 'template';
+  private tabMenuDocId: string | null = null;
+  private tabMenuTrigger: HTMLElement | null = null;
+  private draggedDocId: string | null = null;
+  private compareSources: CompareSourceOption[] = [];
 
   constructor() {
     const loaded = loadSettings();
@@ -232,6 +237,80 @@ class WrytroveApp {
       openWorkspaceFile: async (entry, line, column) => { await this.openWorkspaceFile(entry, line, column); },
       openRecent: (path) => this.openRecent(path),
       listOpenDocuments: () => this.docs.map((doc) => ({ id: doc.id, name: doc.name, detail: refPath(doc.ref) || doc.displayPath || (doc.sample ? 'Example' : 'Unsaved'), path: refPath(doc.ref) })),
+      openDocumentsForSearch: (): OpenSearchDocument[] => this.docs.map((doc) => ({
+        id: doc.id,
+        name: doc.name,
+        displayPath: refPath(doc.ref) || doc.displayPath || doc.name,
+        path: refPath(doc.ref),
+        dirty: this.dirty(doc),
+        revision: doc.revision,
+        text: doc.state.doc.toString(),
+      })),
+      switchDocumentAndGoTo: (id, line, column) => {
+        if (!this.docs.some((doc) => doc.id === id)) return;
+        if (this.activeId !== id) this.switchDoc(id);
+        this.goToLine(line, column);
+      },
+      openTabStateForFile: (entry) => {
+        const match = this.docs.find((doc) => this.sameRefPath(doc, entry));
+        if (!match) return 'none';
+        return this.dirty(match) ? 'dirty' : 'clean';
+      },
+      applyOpenReplace: (docId, expectedRevision, nextText) => {
+        const doc = this.docs.find((item) => item.id === docId);
+        if (!doc) throw new Error('That tab was closed before the replacement could be applied.');
+        if (doc.revision !== expectedRevision) throw new Error('The open tab changed after preview; run Preview replace again.');
+        if (doc.id === this.activeId) {
+          this.view.dispatch({ changes: { from: 0, to: this.view.state.doc.length, insert: nextText } });
+        } else {
+          const tx = doc.state.update({ changes: { from: 0, to: doc.state.doc.length, insert: nextText } });
+          doc.state = tx.state;
+          doc.revision++;
+          this.docStore.markModified(doc.id);
+          this.renderFiles();
+          this.scheduleRecovery();
+        }
+      },
+      writeReplacedWorkspaceFile: async (entry, bytes, expectedHash) => {
+        if (entry.kind === 'native') {
+          const revoked = await listRevokedFolders().catch(() => [] as string[]);
+          if (revoked.some((folder) => pathInside(entry.path, folder))) {
+            throw new Error('Access to this folder was revoked. Reopen the folder to write again.');
+          }
+          await writeTo({ kind: 'native', path: entry.path }, bytes, entry.name, expectedHash ?? null);
+          return;
+        }
+        if (expectedHash) {
+          const file = await entry.handle.getFile();
+          const currentHash = await sha256(new Uint8Array(await file.arrayBuffer()));
+          if (currentHash !== expectedHash) {
+            throw new Error('The file changed on disk during preview; nothing was overwritten.');
+          }
+        }
+        await writeTo({ kind: 'browser', handle: entry.handle }, bytes, entry.name, null);
+      },
+      syncCleanOpenFile: async (entry, bytes, nextText) => {
+        const doc = this.docs.find((item) => this.sameRefPath(item, entry));
+        if (!doc || this.dirty(doc)) return;
+        const nextHash = await sha256(bytes);
+        const cursor = Math.min(doc.state.selection.main.head, nextText.length);
+        doc.state = createEditorState(nextText, this.settings, (update) => this.onEditorUpdate(update), cursor);
+        doc.savedDoc = doc.state.doc;
+        doc.hash = nextHash;
+        doc.revision++;
+        this.diskChecks.delete(doc.id);
+        this.docStore.open({ id: doc.id, path: refPath(doc.ref), content: nextText, baseHash: nextHash });
+        if (doc.id === this.activeId) {
+          this.view.setState(doc.state);
+          this.applyEditorPreferences();
+          this.lastStatsKey = '';
+          this.minimapCache = null;
+          this.refreshStats();
+          this.drawMinimap();
+        }
+        this.renderFiles();
+        this.scheduleRecovery();
+      },
       recentPaths: () => this.settings.rememberRecent ? [...this.settings.recentFiles] : [],
       switchDocument: (id) => this.switchDoc(id),
       openFolderNote: async (rootName, relative, template) => { await this.openFolderNote(rootName, relative, template); },
@@ -1010,8 +1089,8 @@ class WrytroveApp {
     }
     return false;
   }
-  private async closeDoc(id: string): Promise<void> {
-    const doc = this.docs.find((item) => item.id === id); if (!doc || !(await this.confirmClose(doc))) return;
+  private async closeDoc(id: string): Promise<boolean> {
+    const doc = this.docs.find((item) => item.id === id); if (!doc || !(await this.confirmClose(doc))) return false;
     const index = this.docs.indexOf(doc); const wasActive = doc.id === this.activeId;
     this.docs.splice(index, 1); this.docStore.close(doc.id); this.diskChecks.delete(doc.id); ++this.diskCheckSerial;
     if (this.lastStatsKey.startsWith(`${doc.id}:`)) this.lastStatsKey = '';
@@ -1025,6 +1104,37 @@ class WrytroveApp {
       void this.applyLanguage(); this.view.focus();
     }
     this.renderAll(); this.scheduleRecovery(); void this.checkActiveDisk();
+    return true;
+  }
+
+  private async closeOtherDocs(keepId: string): Promise<void> {
+    const targets = tabsToCloseOthers(this.docs, keepId);
+    for (const target of targets) {
+      if (!(await this.closeDoc(target.id))) break;
+    }
+  }
+
+  private async closeDocsToRight(pivotId: string): Promise<void> {
+    const targets = tabsToCloseRight(this.docs, pivotId);
+    for (const target of targets) {
+      if (!(await this.closeDoc(target.id))) break;
+    }
+  }
+
+  private reorderDoc(fromId: string, toIndex: number): void {
+    const reordered = reorderTabs(this.docs, fromId, toIndex);
+    if (reordered.every((doc, index) => doc === this.docs[index])) return;
+    this.docs = reordered;
+    this.renderFiles();
+    this.scheduleRecovery();
+  }
+
+  private moveDoc(id: string, delta: -1 | 1): void {
+    const moved = moveTabStep(this.docs, id, delta);
+    if (moved.every((doc, index) => doc === this.docs[index])) return;
+    this.docs = moved;
+    this.renderFiles();
+    this.scheduleRecovery();
   }
 
   private fileBadge(name: string): HTMLElement {
@@ -1050,7 +1160,8 @@ class WrytroveApp {
     const nameCounts = new Map<string, number>(), labelCounts = new Map<string, number>();
     for (const doc of this.docs) nameCounts.set(doc.name.toLowerCase(), (nameCounts.get(doc.name.toLowerCase()) || 0) + 1);
     const dirtyCue = getNonColorStateCue('dirty');
-    for (const doc of this.docs) {
+    for (let docIndex = 0; docIndex < this.docs.length; docIndex++) {
+      const doc = this.docs[docIndex];
       const fullPath = refPath(doc.ref) || doc.displayPath;
       const parent = fullPath?.match(/^(.*)[\\/][^\\/]+$/u)?.[1] || (doc.sample ? 'example' : 'unsaved');
       let displayName = (nameCounts.get(doc.name.toLowerCase()) || 0) > 1 ? `${doc.name} · ${parent}` : doc.name;
@@ -1061,7 +1172,9 @@ class WrytroveApp {
       const tab = el('div', `tab${active ? ' active' : ''}`);
       tab.setAttribute('role', 'tab'); tab.setAttribute('aria-selected', String(active)); tab.tabIndex = active ? 0 : -1;
       tab.title = fullPath || `${doc.name}${doc.sample ? ' (example)' : ''}`;
+      tab.dataset.docId = doc.id;
       tab.dataset.dirty = String(dirty);
+      tab.draggable = this.docs.length > 1;
       tab.append(this.fileBadge(doc.name));
       const tabName = el('span', 'tab-name'); tabName.textContent = displayName; tab.append(tabName);
       if (dirty) {
@@ -1076,9 +1189,45 @@ class WrytroveApp {
       const close = el('button', 'tab-close'); close.type = 'button'; setIcon(close, 'close', 13); close.setAttribute('aria-label', `Close ${doc.name}`); close.title = `Close ${doc.name}`;
       close.addEventListener('click', (event) => { event.stopPropagation(); void this.closeDoc(doc.id); });
       tab.append(close); tab.addEventListener('click', () => this.switchDoc(doc.id));
+      tab.addEventListener('mousedown', (event) => { if (event.button === 1) event.preventDefault(); });
+      tab.addEventListener('auxclick', (event) => {
+        if (event.button !== 1) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void this.closeDoc(doc.id);
+      });
+      tab.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        this.openTabContextMenu(doc.id, event.clientX, event.clientY, tab);
+      });
+      tab.addEventListener('dragstart', (event) => {
+        this.draggedDocId = doc.id;
+        if (event.dataTransfer) { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', doc.id); }
+      });
+      tab.addEventListener('dragover', (event) => {
+        if (!this.draggedDocId || this.draggedDocId === doc.id) return;
+        event.preventDefault();
+        tab.classList.add('drag-over');
+      });
+      tab.addEventListener('dragleave', () => tab.classList.remove('drag-over'));
+      tab.addEventListener('drop', (event) => {
+        tab.classList.remove('drag-over');
+        if (!this.draggedDocId || this.draggedDocId === doc.id) return;
+        event.preventDefault();
+        const fromId = this.draggedDocId;
+        this.draggedDocId = null;
+        this.reorderDoc(fromId, docIndex);
+      });
+      tab.addEventListener('dragend', () => { this.draggedDocId = null; });
       tab.addEventListener('keydown', (event) => {
         // A close button is nested inside the tab: never intercept its Enter/Space.
         if (event.target !== tab) return;
+        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+          event.preventDefault();
+          const rect = tab.getBoundingClientRect();
+          this.openTabContextMenu(doc.id, rect.left + 8, rect.bottom + 2, tab);
+          return;
+        }
         if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); this.switchDoc(doc.id); return; }
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
         event.preventDefault();
@@ -1729,6 +1878,7 @@ class WrytroveApp {
   private sameRefPath(doc: Doc, file: WorkspaceFile): boolean {
     if (!doc.ref || doc.ref.kind !== file.kind) return false;
     if (doc.ref.kind === 'native' && file.kind === 'native') return doc.ref.path.toLowerCase() === file.path.toLowerCase();
+    if (doc.ref.kind === 'browser' && file.kind === 'browser') return doc.ref.handle === file.handle;
     return false;
   }
 
@@ -2520,6 +2670,11 @@ class WrytroveApp {
       case 'select-all': selectAll(this.view); this.view.focus(); break;
       case 'find': this.showFind(false); break;
       case 'replace': this.showFind(true); break;
+      case 'compare-files': this.openCompareDialog(); break;
+      case 'close-other-tabs': await this.closeOtherDocs(this.activeId); break;
+      case 'close-tabs-right': await this.closeDocsToRight(this.activeId); break;
+      case 'move-tab-left': this.moveDoc(this.activeId, -1); break;
+      case 'move-tab-right': this.moveDoc(this.activeId, 1); break;
       case 'sidebar': this.toggleSidebar(); break;
       case 'wrap': this.toggleWrap(); break;
       case 'preview-markdown': this.toggleMarkdownPreview(); break;
@@ -2567,6 +2722,170 @@ class WrytroveApp {
     if (active instanceof HTMLElement && active.closest('[data-menu-panel]')) this.view?.focus();
     document.querySelectorAll<HTMLElement>('[data-menu-panel]').forEach((panel) => { panel.hidden = true; });
     document.querySelectorAll<HTMLElement>('[data-menu]').forEach((button) => button.setAttribute('aria-expanded', 'false'));
+    this.closeTabContextMenu();
+  }
+
+  private openTabContextMenu(docId: string, clientX: number, clientY: number, trigger: HTMLElement): void {
+    const index = this.docs.findIndex((item) => item.id === docId);
+    if (index < 0) return;
+    const doc = this.docs[index];
+    this.closeMenus();
+    this.tabMenuDocId = docId;
+    this.tabMenuTrigger = trigger;
+    const menu = $('#tab-context-menu');
+    const setDisabled = (action: string, disabled: boolean) => {
+      const btn = menu.querySelector<HTMLButtonElement>(`[data-tab-action="${action}"]`);
+      if (btn) btn.disabled = disabled;
+    };
+    setDisabled('close-others', this.docs.length <= 1);
+    setDisabled('close-right', index >= this.docs.length - 1);
+    setDisabled('move-left', index <= 0);
+    setDisabled('move-right', index >= this.docs.length - 1);
+    setDisabled('copy-path', !(refPath(doc.ref) || doc.displayPath));
+    menu.hidden = false;
+    const rect = menu.getBoundingClientRect();
+    const x = Math.max(6, Math.min(clientX, Math.max(6, window.innerWidth - (rect.width || 210) - 8)));
+    const y = Math.max(6, Math.min(clientY, Math.max(6, window.innerHeight - (rect.height || 260) - 8)));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+    menu.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus();
+  }
+
+  private closeTabContextMenu(restoreFocus = false): void {
+    const menu = document.getElementById('tab-context-menu');
+    if (!menu || menu.hidden) {
+      this.tabMenuDocId = null;
+      this.tabMenuTrigger = null;
+      return;
+    }
+    const trigger = this.tabMenuTrigger;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && menu.contains(active) && !restoreFocus) this.view?.focus();
+    menu.hidden = true;
+    this.tabMenuDocId = null;
+    this.tabMenuTrigger = null;
+    if (restoreFocus && trigger?.isConnected) trigger.focus();
+  }
+
+  private async handleTabMenuAction(action: string): Promise<void> {
+    const targetId = this.tabMenuDocId;
+    this.closeTabContextMenu();
+    if (!targetId) return;
+    const doc = this.docs.find((item) => item.id === targetId);
+    if (!doc) return;
+    switch (action) {
+      case 'close':
+        await this.closeDoc(targetId);
+        break;
+      case 'close-others':
+        await this.closeOtherDocs(targetId);
+        break;
+      case 'close-right':
+        await this.closeDocsToRight(targetId);
+        break;
+      case 'move-left':
+        this.moveDoc(targetId, -1);
+        this.view?.focus();
+        break;
+      case 'move-right':
+        this.moveDoc(targetId, 1);
+        this.view?.focus();
+        break;
+      case 'copy-path': {
+        const path = refPath(doc.ref) || doc.displayPath;
+        if (!path) { this.toast('This unsaved tab does not have a file path yet.'); return; }
+        try {
+          await navigator.clipboard.writeText(path);
+          this.toast('File path copied.');
+        } catch {
+          this.toast(path);
+        }
+        this.view?.focus();
+        break;
+      }
+      case 'compare':
+        this.openCompareDialog(targetId);
+        break;
+    }
+  }
+
+  private openCompareDialog(preferredDocId?: string): void {
+    this.compareSources = buildCompareSources(
+      this.docs.map((doc) => ({
+        id: doc.id,
+        name: doc.name,
+        text: doc.state.doc.toString(),
+        savedText: (doc.ref || this.dirty(doc)) ? doc.savedDoc.toString() : null,
+        dirty: this.dirty(doc),
+      })),
+    );
+    const left = $<HTMLSelectElement>('#compare-left');
+    const right = $<HTMLSelectElement>('#compare-right');
+    left.replaceChildren();
+    right.replaceChildren();
+    for (const source of this.compareSources) {
+      const optA = el('option'); optA.value = source.key; optA.textContent = source.label; left.append(optA);
+      const optB = el('option'); optB.value = source.key; optB.textContent = source.label; right.append(optB);
+    }
+    const focusId = preferredDocId || this.activeId;
+    const focusDoc = this.docs.find((doc) => doc.id === focusId) || this.active;
+    const savedOption = this.compareSources.find((src) => src.key === `saved:${focusDoc.id}`);
+    if (this.dirty(focusDoc) && savedOption) {
+      left.value = savedOption.key;
+      right.value = `tab:${focusDoc.id}`;
+    } else if (this.docs.length >= 2) {
+      const other = this.docs.find((doc) => doc.id !== focusDoc.id) || this.docs[0];
+      left.value = `tab:${other.id}`;
+      right.value = `tab:${focusDoc.id}`;
+    } else if (this.compareSources.length) {
+      left.value = this.compareSources[0].key;
+      right.value = this.compareSources[0].key;
+    }
+    this.renderCompareView();
+    this.showDialog('compare-dialog');
+    left.focus();
+  }
+
+  private renderCompareView(): void {
+    const leftKey = $<HTMLSelectElement>('#compare-left').value;
+    const rightKey = $<HTMLSelectElement>('#compare-right').value;
+    const left = this.compareSources.find((src) => src.key === leftKey);
+    const right = this.compareSources.find((src) => src.key === rightKey);
+    const diffBox = $('#compare-diff');
+    diffBox.replaceChildren();
+    if (!left || !right) {
+      $('#compare-summary').textContent = 'Select two tabs or saved baselines to compare.';
+      return;
+    }
+    const result = computeCompareView(left.text, right.text);
+    if (result.identical) {
+      $('#compare-summary').textContent = `Identical · ${result.summary.unchangedLines ?? 0} line(s)`;
+    } else if (result.summary.addedLines === null) {
+      $('#compare-summary').textContent = 'Diff preview unavailable for this file size/complexity.';
+    } else {
+      $('#compare-summary').textContent = `+${result.summary.addedLines} added / −${result.summary.removedLines} removed · ${result.summary.unchangedLines} unchanged line(s)`;
+    }
+    if (!result.diff) {
+      diffBox.textContent = 'Files are too large for an inline line diff preview.';
+      return;
+    }
+    let lines = 0;
+    for (const change of result.diff) {
+      const chunks = change.value.split(/(?<=\n)/u);
+      for (const chunk of chunks) {
+        if (!chunk) continue;
+        if (lines++ >= 400) break;
+        const span = el('span', change.added ? 'diff-added' : change.removed ? 'diff-removed' : 'diff-same');
+        span.textContent = `${change.added ? '+' : change.removed ? '−' : ' '} ${chunk.replace(/\n$/u, '')}`;
+        diffBox.append(span);
+      }
+      if (lines >= 400) break;
+    }
+    if (lines >= 400) {
+      const note = el('span', 'diff-same');
+      note.textContent = '… diff preview truncated at 400 lines';
+      diffBox.append(note);
+    }
   }
 
   private showFind(replace: boolean): void {
@@ -3074,9 +3393,23 @@ class WrytroveApp {
       if (action) { void this.handleAction(action.dataset.action || ''); return; }
       const close = target.closest<HTMLElement>('[data-close-dialog]');
       if (close) { const dialog = document.getElementById(close.dataset.closeDialog || '') as HTMLDialogElement | null; dialog?.close(); this.view?.focus(); return; }
+      const tabAction = target.closest<HTMLButtonElement>('#tab-context-menu [data-tab-action]');
+      if (tabAction) { void this.handleTabMenuAction(tabAction.dataset.tabAction || ''); return; }
       if (!target.closest('[data-menu-panel]')) this.closeMenus();
+      if (!target.closest('#tab-context-menu')) this.closeTabContextMenu();
     });
     document.addEventListener('keydown', (event) => this.onKey(event), true);
+    $('#compare-left').addEventListener('change', () => this.renderCompareView());
+    $('#compare-right').addEventListener('change', () => this.renderCompareView());
+    $('#compare-swap').addEventListener('click', () => {
+      const left = $<HTMLSelectElement>('#compare-left');
+      const right = $<HTMLSelectElement>('#compare-right');
+      const prevLeft = left.value;
+      left.value = right.value;
+      right.value = prevLeft;
+      this.renderCompareView();
+    });
+    $('#compare-dialog').addEventListener('close', () => this.view?.focus());
 
     $('#language').addEventListener('change', (event) => {
       const value = (event.target as HTMLSelectElement).value;
@@ -3348,6 +3681,17 @@ class WrytroveApp {
   private onKey(event: KeyboardEvent): void {
     const mod = event.ctrlKey || event.metaKey;
     const key = event.key.toLowerCase();
+    const openTabMenu = $('#tab-context-menu');
+    if (!openTabMenu.hidden && !document.querySelector('dialog[open]')) {
+      const items = Array.from(openTabMenu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'));
+      if (event.key === 'Escape') { event.preventDefault(); this.closeTabContextMenu(true); return; }
+      if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) && items.length) {
+        event.preventDefault();
+        const next = menuMove(event.key, items.indexOf(document.activeElement as HTMLButtonElement), items.length);
+        if (next !== null) items[next].focus();
+        return;
+      }
+    }
     const openMenu = document.querySelector<HTMLElement>('[data-menu-panel]:not([hidden])');
     if (openMenu && !document.querySelector('dialog[open]')) {
       const name = openMenu.dataset.menuPanel;
@@ -3366,7 +3710,7 @@ class WrytroveApp {
       if (this.findOpen) { event.preventDefault(); this.closeFind(); return; }
       if (this.view && hasGhost(this.view)) { event.preventDefault(); clearGhost(this.view); this.renderAiStatus(); return; }
       if (this.settings.focus.zen) { event.preventDefault(); this.toggleFocus('zen'); return; }
-      this.closeMenus(); return;
+      this.closeMenus(); this.closeTabContextMenu(); return;
     }
     if (document.querySelector('dialog[open]')) return;
     if (mod && event.shiftKey && event.code === 'Space') { event.preventDefault(); void this.requestAi(true); return; }

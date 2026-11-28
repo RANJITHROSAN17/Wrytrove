@@ -10,6 +10,8 @@ describe('command palette actions', () => {
       'focus-mode', 'typewriter-mode', 'zen-mode', 'spellcheck', 'minimap',
       'dictate', 'quick-capture', 'daily-note', 'new-template', 'tab-outline',
       'notes-panel', 'goal', 'ai-actions', 'review-change', 'arena',
+      'find-all', 'compare-files', 'move-tab-left', 'move-tab-right',
+      'close-other-tabs', 'close-tabs-right',
     ]) {
       expect(actions.has(required)).toBe(true);
     }
