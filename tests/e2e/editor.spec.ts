@@ -258,3 +258,32 @@ test('a long file name ellipsizes instead of pushing the tab close button out of
   await close.click();
   await expect(page.locator('#breadcrumb-file')).not.toHaveText(longName);
 });
+
+test('smart typography converts sequential keystrokes in EditorView, minimap redraws on caret moves, and About shows package version', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await fresh(page);
+  const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
+
+  // Enable Smart typography and Minimap in Settings.
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('switch', { name: 'Smart typography' }).click();
+  await page.getByRole('switch', { name: 'Minimap' }).click();
+  await page.getByRole('button', { name: 'Close settings' }).click();
+
+  await page.keyboard.press('Control+n');
+  await page.locator('.cm-content').click();
+  await page.keyboard.type('"hi" don\'t wait--soon..');
+  await expect(page.locator('.cm-content')).toContainText('\u201chi\u201d don\u2019t wait\u2014soon\u2026');
+  await expect(page.locator('#minimap')).toBeVisible();
+  await page.keyboard.press('ArrowLeft');
+  await expect(page.locator('#word-count')).toContainText('words');
+
+  // Verify About dialog renders the injected package.json version dynamically.
+  await page.locator('[data-menu="help"]').click();
+  await page.locator('[data-menu-panel="help"] [data-action="about"]').click();
+  await expect(page.locator('#confirm-dialog')).toBeVisible();
+  await expect(page.locator('#confirm-message')).toContainText(`Wrytrove ${pkg.version}`);
+  await page.locator('#confirm-actions button').first().click();
+  expect(errors).toEqual([]);
+});

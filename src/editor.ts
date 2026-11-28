@@ -160,13 +160,14 @@ export function computeSmartTypingEdit(state: EditorState, from: number, to: num
  * so pastes, IME composition, undo and multi-cursor edits are never rewritten.
  */
 function smartTypingExtension(): Extension {
-  return EditorView.inputHandler.of((view, from, to, text) => {
+  // Precedence must beat closeBrackets() so prose smart quotes curl instead of being auto-closed as ASCII "".
+  return Prec.high(EditorView.inputHandler.of((view, from, to, text) => {
     if (view.composing) return false;
     const edit = computeSmartTypingEdit(view.state, from, to, text);
     if (!edit) return false;
     view.dispatch(edit);
     return true;
-  });
+  }));
 }
 
 /** A ruler line at the configured column, drawn with a repeating gradient. */

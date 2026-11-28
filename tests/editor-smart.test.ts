@@ -1,4 +1,5 @@
 import { EditorState } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
 import { describe, expect, it } from 'vitest';
 import { computeSmartTypingEdit, createEditorState, rulerCompartment } from '../src/editor';
 import { defaults, type Settings } from '../src/storage';
@@ -59,5 +60,26 @@ describe('smart typing and ruler compartment', () => {
     expect(rulerCompartment.get(off)).not.toBeNull();
     expect(rulerCompartment.get(on)).not.toBeNull();
     expect(EditorState.create()).not.toEqual(on);
+  });
+
+  it('orders smart typography inputHandler ahead of closeBrackets when enabled', () => {
+    const plain = createEditorState('', { ...defaults, smart: false }, () => {});
+    const smart = createEditorState('', smartSettings, () => {});
+    const plainHandlers = plain.facet(EditorView.inputHandler);
+    const smartHandlers = smart.facet(EditorView.inputHandler);
+    expect(smartHandlers.length).toBe(plainHandlers.length + 1);
+
+    let dispatched: unknown = null;
+    const fakeView = {
+      composing: false,
+      state: smart,
+      dispatch(spec: unknown) { dispatched = spec; },
+    } as unknown as EditorView;
+    expect(smartHandlers[0](fakeView, 0, 0, '"', () => smart.update({ changes: { from: 0, to: 0, insert: '"' } }))).toBe(true);
+    expect(dispatched).toEqual({
+      changes: { from: 0, to: 0, insert: '\u201c' },
+      selection: { anchor: 1 },
+      userEvent: 'input.type',
+    });
   });
 });
