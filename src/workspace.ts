@@ -239,8 +239,31 @@ export async function walkWorkspace(
   return progress;
 }
 
+export type SearchScope = 'files' | 'open' | 'both';
 export interface SearchResult { root: WorkspaceDirectory; file: WorkspaceFile; line: number; column: number; preview: string; }
-export interface SearchOptions { query: string; caseSensitive: boolean; extensions: string; signal?: AbortSignal; onResult: (result: SearchResult) => void; onProgress?: (progress: WalkProgress) => void; }
+export interface SearchOptions { query: string; caseSensitive: boolean; regex?: boolean; extensions: string; signal?: AbortSignal; onResult: (result: SearchResult) => void; onProgress?: (progress: WalkProgress) => void; }
+export interface OpenSearchDocument { id: string; name: string; displayPath: string; path: string | null; dirty: boolean; revision: number; text: string; }
+export interface UnifiedSearchResult {
+  source: 'open' | 'file';
+  root?: WorkspaceDirectory;
+  file?: WorkspaceFile;
+  docId?: string;
+  label: string;
+  dirty?: boolean;
+  staleDisk?: boolean;
+  line: number;
+  column: number;
+  preview: string;
+}
+export interface SearchMatchSpan { column: number; length: number; text: string; groups: string[]; }
+export interface SearchMatcher {
+  readonly regex: boolean;
+  readonly caseSensitive: boolean;
+  matchAllInLine(line: string): SearchMatchSpan[];
+  firstInLine(line: string): number;
+}
+export const MAX_LINE_MATCHES = 500;
+export const MAX_REPLACE_TEMPLATE_CHARS = 50_000;
 
 /** Comma-separated extensions or literal filenames, not arbitrary regular expressions. */
 export function parseFileFilters(input: string): string[] {
@@ -255,28 +278,204 @@ export function matchesFileFilters(name: string, filters: string[]): boolean {
   return !filters.length || filters.some((filter) => filter.startsWith('.') ? lower.endsWith(filter) : lower === filter);
 }
 
-function literalColumn(line: string, needle: string, caseSensitive: boolean): number {
-  if (caseSensitive) return line.indexOf(needle);
+/** Map UTF-16 offsets between an original string and its Unicode-lowercased form. */
+function findFoldedLiteralSpans(line: string, needle: string): SearchMatchSpan[] {
   const folded = line.toLowerCase();
-  const index = folded.indexOf(needle);
-  if (index < 0 || folded.length === line.length) return index;
-  // Unicode lowercasing can expand a character (for example İ → i + combining dot).
-  // Map the folded UTF-16 offset back to the original editor's UTF-16 offset.
-  let foldedOffset = 0, originalOffset = 0;
-  for (const character of line) {
-    const next = foldedOffset + character.toLowerCase().length;
-    if (index < next) return originalOffset;
-    foldedOffset = next;
-    originalOffset += character.length;
+  if (folded.length === line.length) {
+    const spans: SearchMatchSpan[] = [];
+    for (let index = folded.indexOf(needle); index >= 0; index = folded.indexOf(needle, index + needle.length)) {
+      spans.push({ column: index, length: needle.length, text: line.slice(index, index + needle.length), groups: [] });
+      if (spans.length >= MAX_LINE_MATCHES) break;
+    }
+    return spans;
   }
-  return Math.min(index, line.length);
+  // Unicode lowercasing can expand a character (for example İ → i + combining dot).
+  // Build a map from folded UTF-16 index to original UTF-16 offset.
+  const foldedToOrig: number[] = [];
+  let origOffset = 0;
+  for (const ch of line) {
+    const lowerLen = ch.toLowerCase().length;
+    for (let i = 0; i < lowerLen; i++) foldedToOrig.push(origOffset);
+    origOffset += ch.length;
+  }
+  foldedToOrig.push(line.length);
+  const spans: SearchMatchSpan[] = [];
+  for (let index = folded.indexOf(needle); index >= 0; index = folded.indexOf(needle, index + needle.length)) {
+    const start = foldedToOrig[index] ?? line.length;
+    const end = foldedToOrig[Math.min(index + needle.length, foldedToOrig.length - 1)] ?? line.length;
+    spans.push({ column: start, length: Math.max(0, end - start), text: line.slice(start, end), groups: [] });
+    if (spans.length >= MAX_LINE_MATCHES) break;
+  }
+  return spans;
+}
+
+/** Compile a bounded single-line literal or regular-expression matcher. */
+export function compileSearchMatcher(query: string, options: { caseSensitive: boolean; regex?: boolean }): SearchMatcher {
+  if (!query || query.length > 256 || /[\r\n]/u.test(query)) {
+    throw new Error('Enter a single-line search of up to 256 characters.');
+  }
+  const regexMode = !!options.regex;
+  if (regexMode) {
+    let template: RegExp;
+    try { template = new RegExp(query, options.caseSensitive ? 'g' : 'gi'); }
+    catch (error) {
+      throw new Error(`Enter a valid regular expression: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return {
+      regex: true,
+      caseSensitive: options.caseSensitive,
+      matchAllInLine(line: string): SearchMatchSpan[] {
+        const re = new RegExp(template.source, template.flags);
+        const spans: SearchMatchSpan[] = [];
+        for (;;) {
+          const match = re.exec(line);
+          if (!match) break;
+          spans.push({
+            column: match.index,
+            length: match[0].length,
+            text: match[0],
+            groups: match.slice(1).map((group) => group ?? ''),
+          });
+          if (spans.length >= MAX_LINE_MATCHES) break;
+          if (match[0].length === 0) {
+            if (re.lastIndex >= line.length) break;
+            re.lastIndex += 1;
+          }
+        }
+        return spans;
+      },
+      firstInLine(line: string): number {
+        const re = new RegExp(template.source, template.flags);
+        const match = re.exec(line);
+        return match ? match.index : -1;
+      },
+    };
+  }
+  const needle = options.caseSensitive ? query : query.toLowerCase();
+  return {
+    regex: false,
+    caseSensitive: options.caseSensitive,
+    matchAllInLine(line: string): SearchMatchSpan[] {
+      if (!options.caseSensitive) return findFoldedLiteralSpans(line, needle);
+      const spans: SearchMatchSpan[] = [];
+      for (let index = line.indexOf(needle); index >= 0; index = line.indexOf(needle, index + needle.length)) {
+        spans.push({ column: index, length: needle.length, text: needle, groups: [] });
+        if (spans.length >= MAX_LINE_MATCHES) break;
+      }
+      return spans;
+    },
+    firstInLine(line: string): number {
+      if (options.caseSensitive) return line.indexOf(needle);
+      return findFoldedLiteralSpans(line, needle)[0]?.column ?? -1;
+    },
+  };
+}
+
+/** Expand `$&`, `$$`, and `$1`..`$99` captures in regex mode; literal otherwise. */
+export function expandSearchReplacement(template: string, match: string, groups: readonly string[], regex: boolean): string {
+  if (template.length > MAX_REPLACE_TEMPLATE_CHARS) {
+    throw new Error(`Replacement text exceeds ${MAX_REPLACE_TEMPLATE_CHARS.toLocaleString()} characters.`);
+  }
+  if (template.includes('\0')) throw new Error('Replacement text cannot contain NUL characters.');
+  if (!regex) return template;
+  return template.replace(/\$(?:(\$)|(&)|(\d{1,2}))/gu, (token, dollar: string | undefined, full: string | undefined, digits: string | undefined) => {
+    if (dollar) return '$';
+    if (full) return match;
+    if (digits) {
+      const index = Number(digits) - 1;
+      if (index >= 0 && index < groups.length) return groups[index] ?? '';
+      return '';
+    }
+    return token;
+  });
+}
+
+/** Replace every match line-by-line while preserving CRLF vs LF line endings. */
+export function replaceInText(text: string, matcher: SearchMatcher, replacementTemplate: string): { nextText: string; replacements: number } {
+  if (replacementTemplate.length > MAX_REPLACE_TEMPLATE_CHARS) {
+    throw new Error(`Replacement text exceeds ${MAX_REPLACE_TEMPLATE_CHARS.toLocaleString()} characters.`);
+  }
+  if (replacementTemplate.includes('\0')) throw new Error('Replacement text cannot contain NUL characters.');
+  const rawLines = text.split('\n');
+  let replacements = 0;
+  const outLines: string[] = [];
+  for (const rawLine of rawLines) {
+    const cr = rawLine.endsWith('\r') ? '\r' : '';
+    const line = cr ? rawLine.slice(0, -1) : rawLine;
+    const spans = matcher.matchAllInLine(line);
+    if (!spans.length) { outLines.push(rawLine); continue; }
+    let rebuilt = '';
+    let cursor = 0;
+    for (const span of spans) {
+      if (span.column < cursor) continue;
+      rebuilt += line.slice(cursor, span.column);
+      rebuilt += expandSearchReplacement(replacementTemplate, span.text, span.groups, matcher.regex);
+      cursor = span.column + span.length;
+      replacements++;
+    }
+    rebuilt += line.slice(cursor);
+    outLines.push(`${rebuilt}${cr}`);
+  }
+  return { nextText: outLines.join('\n'), replacements };
+}
+
+function linePreview(line: string, column: number): string {
+  const start = Math.max(0, column - 100);
+  return `${start ? '…' : ''}${line.slice(start, start + 260)}${line.length > start + 260 ? '…' : ''}`;
+}
+
+export function searchOpenDocuments(
+  docs: readonly OpenSearchDocument[],
+  options: {
+    query: string;
+    caseSensitive: boolean;
+    regex?: boolean;
+    extensions: string;
+    signal?: AbortSignal;
+    limit?: number;
+    onResult: (result: UnifiedSearchResult) => void;
+  },
+): { matches: number; files: number; skipped: number; truncated: boolean; cancelled: boolean; issues: string[] } {
+  const matcher = compileSearchMatcher(options.query, { caseSensitive: options.caseSensitive, regex: options.regex });
+  const filters = parseFileFilters(options.extensions);
+  const limit = Math.max(1, options.limit ?? MAX_SEARCH_RESULTS);
+  let matches = 0, files = 0, skipped = 0, truncated = false;
+  const issues: string[] = [];
+  for (const doc of docs) {
+    if (isAborted(options.signal)) break;
+    if (!matchesFileFilters(doc.name, filters)) continue;
+    if (doc.text.length > MAX_SEARCH_FILE_BYTES) {
+      skipped++;
+      if (issues.length < 8) issues.push(`${doc.displayPath || doc.name}: exceeds the ${Math.round(MAX_SEARCH_FILE_BYTES / 1024 / 1024)} MiB search limit.`);
+      continue;
+    }
+    files++;
+    const rawLines = doc.text.split('\n');
+    for (let index = 0; index < rawLines.length; index++) {
+      if (isAborted(options.signal)) break;
+      const line = rawLines[index].endsWith('\r') ? rawLines[index].slice(0, -1) : rawLines[index];
+      const column = matcher.firstInLine(line);
+      if (column < 0) continue;
+      options.onResult({
+        source: 'open',
+        docId: doc.id,
+        label: doc.displayPath || doc.name,
+        dirty: doc.dirty,
+        line: index + 1,
+        column: column + 1,
+        preview: linePreview(line, column),
+      });
+      matches++;
+      if (matches >= limit) { truncated = true; break; }
+    }
+    if (truncated) break;
+  }
+  return { matches, files, skipped, truncated, cancelled: isAborted(options.signal), issues };
 }
 
 export async function searchWorkspace(root: WorkspaceDirectory | readonly WorkspaceDirectory[], options: SearchOptions): Promise<WalkProgress & { matches: number; cancelled: boolean }> {
-  const query = options.query;
-  if (!query || query.length > 256 || /[\r\n]/u.test(query)) throw new Error('Enter a single-line search of up to 256 characters.');
+  const matcher = compileSearchMatcher(options.query, { caseSensitive: options.caseSensitive, regex: options.regex });
   const filters = parseFileFilters(options.extensions);
-  const needle = options.caseSensitive ? query : query.toLowerCase();
   let matches = 0;
   const progress = await walkWorkspace(root, async (entry, state, sourceRoot) => {
     if (!matchesFileFilters(entry.name, filters)) return;
@@ -284,15 +483,13 @@ export async function searchWorkspace(root: WorkspaceDirectory | readonly Worksp
       const opened = await readWorkspaceFile(entry, MAX_SEARCH_FILE_BYTES);
       if (isAborted(options.signal)) return false;
       const text = decodeFile(opened.bytes).text;
-      const lines = text.split('\n');
-      for (let index = 0; index < lines.length; index++) {
+      const rawLines = text.split('\n');
+      for (let index = 0; index < rawLines.length; index++) {
         if (isAborted(options.signal)) return false;
-        const line = lines[index];
-        const column = literalColumn(line, needle, options.caseSensitive);
+        const line = rawLines[index].endsWith('\r') ? rawLines[index].slice(0, -1) : rawLines[index];
+        const column = matcher.firstInLine(line);
         if (column < 0) continue;
-        const start = Math.max(0, column - 100);
-        const preview = `${start ? '…' : ''}${line.slice(start, start + 260)}${line.length > start + 260 ? '…' : ''}`;
-        options.onResult({ root: sourceRoot, file: entry, line: index + 1, column: column + 1, preview });
+        options.onResult({ root: sourceRoot, file: entry, line: index + 1, column: column + 1, preview: linePreview(line, column) });
         matches++;
         if (matches >= MAX_SEARCH_RESULTS) return false;
       }

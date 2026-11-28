@@ -589,3 +589,118 @@ test('workspace roots default to untrusted and surface explicit trust controls p
   await openFolder(page);
   await expect(page.getByRole('button', { name: 'Workspace trust for demo-project: untrusted' })).toBeVisible();
 });
+
+test('searches open tabs with regex without an open folder and jumps to matching tab and line', async ({ page }) => {
+  await freshProject(page);
+  await page.getByRole('tab', { name: /quick-notes\.md/ }).click();
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText('\ntoken_742 in draft note');
+
+  await page.getByRole('tab', { name: /welcome\.py/ }).click();
+  await expect(page.locator('#breadcrumb-file')).toHaveText('welcome.py');
+
+  await page.locator('[data-menu="edit"]').click();
+  await page.locator('[data-menu-panel="edit"] [data-action="find-all"]').click();
+  await expect(page.getByRole('heading', { name: 'Find in files' })).toBeVisible();
+  await expect(page.locator('#workspace-scope-open')).toHaveAttribute('aria-pressed', 'true');
+  await page.locator('#workspace-regex').check();
+  await page.locator('#workspace-query').fill('token_\\d{3}');
+  await page.getByRole('button', { name: 'Search open tabs' }).click();
+
+  await expect(page.locator('#workspace-search-results')).toContainText('quick-notes.md');
+  await expect(page.locator('#workspace-search-results')).toContainText('Unsaved tab');
+  await page.locator('#workspace-search-results button').filter({ hasText: 'quick-notes.md' }).click();
+  await expect(page.locator('#breadcrumb-file')).toHaveText('quick-notes.md');
+  await expect(page.locator('.cm-content')).toContainText('token_742 in draft note');
+});
+
+test('workspace find and replace previews diffs, updates open tabs undoably and writes saved folder files', async ({ page }) => {
+  await freshProject(page);
+  await openFolder(page);
+  await openOne(page);
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText('\nextra needle draft');
+
+  await page.keyboard.press('Control+Shift+f');
+  await expect(page.getByRole('heading', { name: 'Find in files' })).toBeVisible();
+  await page.locator('#workspace-scope-both').click();
+  await page.locator('#workspace-query').fill('needle');
+  await page.locator('#workspace-replace').fill('target');
+  await page.locator('#workspace-filter').fill('.ts');
+  await page.locator('#workspace-replace-preview').click();
+
+  await expect(page.locator('#workspace-replace-review')).toBeVisible();
+  await expect(page.locator('#workspace-replace-summary')).toContainText('3 replacement(s) across 2 file(s)');
+  await expect(page.locator('#workspace-replace-list')).toContainText('one.ts');
+  await expect(page.locator('#workspace-replace-list')).toContainText('src/two.ts');
+  await expect(page.locator('#workspace-replace-list')).not.toContainText('docs/readme.md');
+
+  // Toggling per-file selection updates the apply action count live.
+  const diskBox = page.locator('#workspace-replace-list .replace-card').filter({ hasText: 'src/two.ts' }).locator('input[type="checkbox"]');
+  await diskBox.uncheck();
+  await expect(page.locator('#workspace-replace-apply')).toHaveText('Apply to 1 file(s)');
+  await diskBox.check();
+  await expect(page.locator('#workspace-replace-apply')).toHaveText('Apply to 2 file(s)');
+
+  await page.locator('#workspace-replace-apply').click();
+  await expect(page.locator('#workspace-search-status')).toContainText('Applied 3 replacement(s) across 2 file(s)');
+  await page.getByRole('button', { name: 'Close folder search' }).click();
+
+  await expect(page.locator('.cm-content')).toContainText('target first');
+  await expect(page.locator('.cm-content')).toContainText('extra target draft');
+
+  // Open-tab replacement is a single undoable editor step.
+  await page.keyboard.press('Control+z');
+  await expect(page.locator('.cm-content')).toContainText('Needle first');
+
+  // Saved disk replacement persisted to src/two.ts.
+  await page.keyboard.press('Control+Shift+f');
+  await page.locator('#workspace-scope-files').click();
+  await page.locator('#workspace-query').fill('target');
+  await page.locator('#workspace-filter').fill('.ts');
+  await page.getByRole('button', { name: 'Search folder' }).click();
+  await expect(page.locator('#workspace-search-results')).toContainText('src/two.ts:2:1');
+});
+
+test('tab context menu reorders tabs, middle-click closes tabs, and compare dialog diffs baselines and tabs', async ({ page }) => {
+  await freshProject(page);
+  await page.keyboard.press('Control+n');
+  await page.locator('.cm-content').click();
+  await page.keyboard.insertText('scratch comparison text');
+  await expect(page.locator('#file-count')).toHaveText('3');
+
+  const firstTab = page.locator('#tabs [role="tab"]').nth(0);
+  await expect(firstTab).toContainText('welcome.py');
+  await firstTab.focus();
+  await page.keyboard.press('Shift+F10');
+  await expect(page.locator('#tab-context-menu')).toBeVisible();
+  await page.locator('#tab-context-menu [data-tab-action="move-right"]').click();
+  await expect(page.locator('#tabs [role="tab"]').nth(1)).toContainText('welcome.py');
+
+  // Middle-click closes a tab cleanly with dirty prompt when edited.
+  await page.locator('#tabs [role="tab"]').filter({ hasText: 'Untitled' }).click({ button: 'middle' });
+  await expect(page.getByRole('heading', { name: 'Save your changes?' })).toBeVisible();
+  await page.locator('#confirm-actions').getByRole('button', { name: 'Don’t save' }).click();
+  await expect(page.locator('#file-count')).toHaveText('2');
+
+  // Modify welcome.py and compare against its saved baseline, then swap with quick-notes.md.
+  await page.getByRole('tab', { name: /welcome\.py/ }).click();
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText('\n# compare line');
+
+  await page.locator('[data-menu="edit"]').click();
+  await page.locator('[data-menu-panel="edit"] [data-action="compare-files"]').click();
+  await expect(page.getByRole('heading', { name: 'Compare tabs or saved version' })).toBeVisible();
+  await expect(page.locator('#compare-summary')).toContainText('+1 added');
+  await expect(page.locator('#compare-diff')).toContainText('# compare line');
+
+  const welcomeValue = await page.locator('#compare-right').inputValue();
+  const notesValue = await page.locator('#compare-left option').filter({ hasText: 'quick-notes.md (tab)' }).getAttribute('value');
+  await page.locator('#compare-left').selectOption(notesValue!);
+  await page.locator('#compare-swap').click();
+  await expect(page.locator('#compare-left')).toHaveValue(welcomeValue);
+  await expect(page.locator('#compare-right')).toHaveValue(notesValue!);
+});
