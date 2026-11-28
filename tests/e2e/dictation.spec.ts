@@ -128,7 +128,7 @@ test('dictated text reaches the document without clicking into the editor', asyn
   await expect(page.locator('#dictation-chip-text')).toHaveText('Listening');
 
   // The transcript arrives on its own, through the real engine.
-  await expect(page.locator('.cm-line').last()).toHaveText(/spoken words/u, { timeout: 15_000 });
+  await expect(page.locator('.cm-content')).toContainText('spoken words', { timeout: 15_000 });
   expect(await documentText(page)).toContain('spoken words');
 });
 
@@ -137,8 +137,18 @@ test('the second chunk is appended to the first, separated by one space', async 
   await editSettings(page, async () => { await page.locator('#setting-dictation').click(); });
   await page.locator('.cm-content').click();
   await page.locator('#dictate-button').click();
-  await expect(page.locator('.cm-line').last()).toHaveText(/spoken words/u, { timeout: 15_000 });
-  await expect(page.locator('.cm-line').last()).toHaveText(/spoken words spoken words/u, { timeout: 15_000 });
+  await expect(page.locator('.cm-content')).toContainText('spoken words', { timeout: 15_000 });
+  await expect(page.locator('.cm-content')).toContainText('spoken words spoken words', { timeout: 15_000 });
+});
+
+test('dictated text inserts at the caret rather than jumping to the end of the file', async ({ page }) => {
+  await openApp(page);
+  await editSettings(page, async () => { await page.locator('#setting-dictation').click(); });
+  await page.keyboard.press('Control+n');
+  await page.keyboard.insertText('before  after');
+  for (let i = 0; i < ' after'.length; i++) await page.keyboard.press('ArrowLeft');
+  await page.locator('#dictate-button').click();
+  await expect(page.locator('.cm-line').first()).toHaveText('before spoken words after', { timeout: 15_000 });
 });
 
 test('pressing the mic button again stops recording and releases the microphone', async ({ page }) => {
@@ -162,7 +172,7 @@ test('audio is sent only to the selected loopback speech server', async ({ page 
   });
   await page.locator('.cm-content').click();
   await page.locator('#dictate-button').click();
-  await expect(page.locator('.cm-line').last()).toHaveText(/spoken words/u, { timeout: 15_000 });
+  await expect(page.locator('.cm-content')).toContainText('spoken words', { timeout: 15_000 });
 
   const requested = await page.evaluate(() => (window as unknown as { __speechRequests: string[] }).__speechRequests);
   expect(requested.length).toBeGreaterThan(0);
