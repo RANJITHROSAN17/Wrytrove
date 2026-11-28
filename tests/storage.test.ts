@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { defaults, isValidSession, loadSettings, saveSettings, SETTINGS_KEY, LEGACY_SETTINGS_KEY, LEGACY_DB } from '../src/storage';
+import { defaults, isValidSession, loadSettings, MAX_FONT_SIZE, MIN_FONT_SIZE, saveSettings, SETTINGS_KEY, LEGACY_SETTINGS_KEY, LEGACY_DB } from '../src/storage';
 import { DEFAULT_DAILY_TEMPLATE } from '../src/daily';
 import { DEFAULT_SPEECH_ENDPOINT } from '../src/dictation';
 
@@ -42,6 +42,33 @@ describe('writing-surface settings', () => {
     expect(loadSettings().settings.daily.folder).toBe('Daily');
     localStorage.setItem(SETTINGS_KEY, JSON.stringify({ daily: { folder: 'Journal/2026' } }));
     expect(loadSettings().settings.daily.folder).toBe('Journal/2026');
+    // An explicitly cleared daily folder (empty string = workspace root) stays empty.
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ daily: { folder: '' } }));
+    expect(loadSettings().settings.daily.folder).toBe('');
+  });
+
+  it('clamps fontSize to the selector bounds (12..24)', () => {
+    expect(MIN_FONT_SIZE).toBe(12);
+    expect(MAX_FONT_SIZE).toBe(24);
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ fontSize: 6 }));
+    expect(loadSettings().settings.fontSize).toBe(12);
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ fontSize: 40 }));
+    expect(loadSettings().settings.fontSize).toBe(24);
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ fontSize: 17 }));
+    expect(loadSettings().settings.fontSize).toBe(17);
+  });
+
+  it('accepts redacted encrypted-session documents in isValidSession', () => {
+    expect(isValidSession({
+      version: 1,
+      activeId: 'a',
+      documents: [{
+        id: 'a', name: 'note.md', path: 'C:\\note.md', text: '', savedText: null,
+        textRedacted: true, encoding: 'UTF-8', savedEncoding: 'UTF-8',
+        lineEnding: 'LF', savedLineEnding: 'LF', mixedLineEndings: false,
+        hash: null, selection: 0, languageOverride: null, sample: false, wasBrowserFile: false,
+      }],
+    })).toBe(true);
   });
 
   it('falls back to the default template when a stored one is unusably long', () => {

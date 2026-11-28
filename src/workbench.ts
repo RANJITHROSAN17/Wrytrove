@@ -6,6 +6,8 @@ import { ARENA_API_ENDPOINT, ARENA_KEYS_URL, ARENA_PRIVACY_URL, ARENA_WEBSITE, M
 import { findPotentialSecrets } from './sensitive-text';
 import { sha256, encodeFile, decodeFile } from './encoding';
 import { isSafeRelativePath } from './daily';
+import { comparablePath } from './access-panel';
+import { isAccessRevokedError } from './access-revocation';
 import { ExternalChangeError, writeTo, type NativeSaveMetadata, type OpenedFile } from './platform';
 import { scanNoteRoots, type NoteScan } from './note-index-scan';
 import { MAX_WORKSPACE_ROOTS, createWorkspaceEntry, listWorkspaceDirectory, readWorkspaceFile, pickWorkspace, rankWorkspaceFiles, searchWorkspace, walkWorkspace, type DirectoryListing, type NewWorkspaceEntryKind, type SearchResult, type WalkProgress, type WorkspaceDirectory, type WorkspaceFile } from './workspace';
@@ -53,7 +55,7 @@ type QuickItem =
   | { kind: 'recent'; name: string; detail: string; path: string }
   | { kind: 'workspace'; name: string; detail: string; file: WorkspaceFile };
 
-const COMMANDS: { label: string; action: string; shortcut?: string }[] = [
+export const COMMANDS: { label: string; action: string; shortcut?: string }[] = [
   { label: 'New file', action: 'new', shortcut: 'Ctrl+N' },
   { label: 'Open files', action: 'open', shortcut: 'Ctrl+O' },
   { label: 'Open folder', action: 'open-folder' },
@@ -82,6 +84,18 @@ const COMMANDS: { label: string; action: string; shortcut?: string }[] = [
   { label: 'Toggle sidebar', action: 'sidebar', shortcut: 'Ctrl+B' },
   { label: 'Toggle word wrap', action: 'wrap', shortcut: 'Alt+Z' },
   { label: 'Toggle Markdown preview', action: 'preview-markdown' },
+  { label: 'Toggle focus mode', action: 'focus-mode', shortcut: 'F8' },
+  { label: 'Toggle typewriter mode', action: 'typewriter-mode', shortcut: 'F9' },
+  { label: 'Toggle zen mode', action: 'zen-mode', shortcut: 'F11' },
+  { label: 'Toggle spell-check', action: 'spellcheck' },
+  { label: 'Toggle minimap', action: 'minimap' },
+  { label: 'Dictate', action: 'dictate', shortcut: 'Ctrl+Shift+M' },
+  { label: 'Quick capture', action: 'quick-capture', shortcut: 'Ctrl+Alt+N' },
+  { label: "Open today's note", action: 'daily-note', shortcut: 'Ctrl+Alt+D' },
+  { label: 'New note from template', action: 'new-template' },
+  { label: 'Outline of this note', action: 'tab-outline', shortcut: 'Ctrl+Shift+O' },
+  { label: 'Toggle notes panel', action: 'notes-panel', shortcut: 'Ctrl+Alt+B' },
+  { label: 'Set daily writing goal', action: 'goal' },
   { label: 'Switch theme', action: 'theme' },
   { label: 'Settings', action: 'settings', shortcut: 'Ctrl+,' },
 ];
@@ -98,6 +112,7 @@ interface WorkspaceRootState {
 
 export class Workbench {
   private roots: WorkspaceRootState[] = [];
+  private sessionNativeRoots = new Map<string, { path: string; name: string }>();
   private rootSequence = 0;
   private folderGeneration = 0;
   private createTarget: { root: WorkspaceRootState; parent: WorkspaceDirectory } | null = null;
@@ -188,10 +203,32 @@ export class Workbench {
       const generation = ++this.folderGeneration;
       this.updateWorkspaceHeading();
       $('#workspace-tree-status').textContent = `Loading ${selected.name}…`;
-      const listing = await listWorkspaceDirectory(selected);
-      if (generation !== this.folderGeneration || !this.roots.includes(root)) return;
-      root.listings.set('', listing); this.renderTree();
-    } catch (error) { $('#workspace-tree-status').textContent = `Could not read folder: ${this.error(error)}`; this.host.toast(`Could not open folder: ${this.error(error)}`); }
+      try {
+        const listing = await listWorkspaceDirectory(selected);
+        if (selected.kind === 'native') {
+          this.sessionNativeRoots.set(comparablePath(selected.path), { path: selected.path, name: selected.name });
+        }
+        if (generation !== this.folderGeneration || !this.roots.includes(root)) return;
+        root.listings.set('', listing); this.renderTree();
+      } catch (readError) {
+        if (this.roots.includes(root)) {
+          this.roots = this.roots.filter((item) => item !== root);
+          this.updateWorkspaceHeading();
+          this.renderTree();
+          this.host.onIndexChanged(true);
+        }
+        throw readError;
+      }
+    } catch (error) {
+      if (isAccessRevokedError(error)) {
+        const message = 'Access to this folder was revoked. Restore it in Settings → Access leases, then choose the folder again.';
+        $('#workspace-tree-status').textContent = message;
+        this.host.toast(message);
+        return;
+      }
+      $('#workspace-tree-status').textContent = `Could not read folder: ${this.error(error)}`;
+      this.host.toast(`Could not open folder: ${this.error(error)}`);
+    }
   }
 
   private updateWorkspaceHeading(): void {
@@ -773,6 +810,13 @@ export class Workbench {
   /** Native folders in the open workspace, for the Access leases panel. */
   nativeFolders(): { path: string; name: string }[] {
     return this.roots.flatMap((root) => root.folder.kind === 'native' ? [{ path: root.folder.path, name: root.folder.name }] : []);
+  }
+
+  /** All native folders opened during this session (both active and closed), held in memory only. */
+  knownNativeFolders(): { path: string; name: string }[] {
+    const merged = new Map(this.sessionNativeRoots);
+    for (const folder of this.nativeFolders()) merged.set(comparablePath(folder.path), folder);
+    return [...merged.values()];
   }
 
   /** A snapshot for resolving a saved file against the currently open roots. */

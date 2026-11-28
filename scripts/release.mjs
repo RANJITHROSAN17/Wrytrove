@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SPDX_OPERATORS = new Set(['AND', 'OR', 'WITH', 'NONE', 'NOASSERTION']);
-const REPOSITORY = process.env.GITHUB_REPOSITORY || 'RANJITHROSAN17/morrow-editor';
+const REPOSITORY = process.env.GITHUB_REPOSITORY || 'RANJITHROSAN17/Wrytrove';
 
 function fail(message) {
   throw new Error(message);
@@ -252,7 +252,7 @@ function writeWinget(directory, tag) {
     'Publisher: RANJITHROSAN17',
     'PublisherUrl: https://github.com/RANJITHROSAN17',
     'PackageName: Wrytrove',
-    'PackageUrl: https://github.com/RANJITHROSAN17/morrow-editor',
+    'PackageUrl: https://github.com/RANJITHROSAN17/Wrytrove',
     'License: MIT',
     'ShortDescription: A small local-first text and code editor for Windows.',
     'ManifestType: defaultLocale',
@@ -264,7 +264,7 @@ function writeWinget(directory, tag) {
     'Publisher: RANJITHROSAN17',
     'PublisherUrl: https://github.com/RANJITHROSAN17',
     'PackageName: Wrytrove',
-    'PackageUrl: https://github.com/RANJITHROSAN17/morrow-editor',
+    'PackageUrl: https://github.com/RANJITHROSAN17/Wrytrove',
     'License: MIT',
     'ShortDescription: A small local-first text and code editor for Windows.',
     'Description: Wrytrove is a local-first text and code editor for notes and quick programming tasks.',

@@ -80,7 +80,8 @@
       "id": "wrytrove-003-encoding-edge-cases",
       "title": "test: extend encoding coverage to BOMs, mixed line endings and round-trips",
       "theme": "encoding-integrity",
-      "status": "ready",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "easy",
       "labels": [
         "good first issue",
@@ -100,7 +101,8 @@
       "id": "wrytrove-006-samples-integrity-tests",
       "title": "test(editor): verify bundled first-launch samples and secret-scan cleanliness",
       "theme": "first-run-samples",
-      "status": "backlog",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "easy",
       "labels": [
         "good first issue",
@@ -120,7 +122,8 @@
       "id": "wrytrove-007-ai-fim-context-and-sanitization",
       "title": "feat(ai): guard FIM context slicing at surrogate-pair boundaries and strip chatty prefixes",
       "theme": "ai-fim-context",
-      "status": "ready",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "easy",
       "labels": [
         "good first issue",
@@ -140,7 +143,8 @@
       "id": "wrytrove-008-workspace-quick-open-ranking",
       "title": "feat(workspace): deterministic Quick Open filename and path ranking across large workspaces",
       "theme": "workspace-quick-open",
-      "status": "backlog",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "medium",
       "labels": [
         "help wanted",
@@ -160,7 +164,8 @@
       "id": "wrytrove-009-sensitive-text-placeholder-hygiene",
       "title": "feat(security): ignore placeholder examples in sensitive-text heuristic while catching sk-/Slack tokens",
       "theme": "text-safety",
-      "status": "backlog",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "easy",
       "labels": [
         "good first issue",
@@ -180,7 +185,8 @@
       "id": "wrytrove-010-change-review-diff-stats",
       "title": "feat(editor): summarize added/removed line counts and reject no-op replacements in change-review",
       "theme": "change-review",
-      "status": "backlog",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "medium",
       "labels": [
         "help wanted",
@@ -199,7 +205,8 @@
       "id": "wrytrove-011-storage-quota-and-schema-guard",
       "title": "fix(storage): degrade gracefully when localStorage exceeds quota during session recovery",
       "theme": "storage-resilience",
-      "status": "backlog",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "medium",
       "labels": [
         "help wanted",
@@ -218,7 +225,8 @@
       "id": "wrytrove-012-external-file-change-detection",
       "title": "feat(windows): detect external on-disk edits on focus and prompt before overwriting",
       "theme": "external-change-detection",
-      "status": "backlog",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "hard",
       "labels": [
         "help wanted",
@@ -238,7 +246,8 @@
       "id": "wrytrove-013-writing-stats-coverage",
       "title": "test(writing): pin TextStats math for prose, CJK text and reading time",
       "theme": "word-stats",
-      "status": "ready",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "easy",
       "labels": [
         "good first issue",
@@ -258,7 +267,8 @@
       "id": "wrytrove-014-note-index-refresh-on-save",
       "title": "feat(notes): refresh backlinks and the tag cloud when an indexed note is saved",
       "theme": "note-index",
-      "status": "backlog",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "medium",
       "labels": [
         "help wanted",
@@ -279,7 +289,8 @@
       "id": "wrytrove-015-focus-mode-a11y",
       "title": "fix(a11y): keep focus and typewriter modes legible and announced",
       "theme": "focus-accessibility",
-      "status": "backlog",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "medium",
       "labels": [
         "help wanted",
@@ -301,7 +312,8 @@
       "id": "wrytrove-016-capture-and-daily-guards",
       "title": "fix(notes): bound quick capture and daily notes against re-entrancy and partial writes",
       "theme": "capture-safety",
-      "status": "backlog",
+      "status": "shipped",
+      "release": "v0.5.0",
       "difficulty": "medium",
       "labels": [
         "help wanted",
@@ -316,6 +328,109 @@
       "verify": "npx vitest run tests/daily.test.ts && npx tsc --noEmit",
       "time_estimate": "~3 hours",
       "body": "## Context\nQuick capture appends to `Inbox.md` (or the configured note) and daily notes are created from a template. Both write files the user has not seen yet. The wedge for this app is \"your work is never lost silently\", so a double submit, an empty capture, or a write that races an external edit must fail loudly instead of appending half a block.\n\n## Acceptance criteria\n- [ ] A second submit while the first is in flight is ignored (the dialog disables its button; enforce it in the module too).\n- [ ] An append whose read-then-write window shows an external change aborts with a clear error and leaves the file untouched.\n- [ ] `isSafeRelativePath` and `dailyNotePath` reject traversal, absolute paths and Windows device names, each proven by a test.\n- [ ] No template expansion can produce a path outside the workspace.\n\n## How to verify\n```bash\nnpx vitest run tests/daily.test.ts && npx tsc --noEmit\n```\n\n## Time estimate\n~3 hours"
+    },
+    {
+      "id": "wrytrove-017-wire-ask-document-ui",
+      "title": "feat(ai): wire verified-citation Ask-Document Q&A into the AI assistant panel",
+      "theme": "ai-qa",
+      "status": "ready",
+      "difficulty": "medium",
+      "labels": [
+        "help wanted",
+        "roadmap",
+        "area/ai"
+      ],
+      "files": [
+        "src/ask-document.ts",
+        "src/main.ts",
+        "index.html",
+        "tests/ask-document.test.ts"
+      ],
+      "verify": "npx vitest run tests/ask-document.test.ts && npm run build",
+      "time_estimate": "~3-4 hours",
+      "body": "## Context\n`src/ask-document.ts` implements cited Q&A verification over bounded document excerpts with SHA-256 citation checks, but is currently tested standalone without UI wiring in `src/main.ts`.\n\nRuns on **any OS**.\n\n## Acceptance criteria\n- [ ] Surface an explicit Ask-Document action in the AI panel behind session consent\n- [ ] Render verified line citations vs unverified `citation unavailable` badges in inert text\n- [ ] Keep existing unit tests in `tests/ask-document.test.ts` and static security audit passing\n\n## How to verify\n```bash\nnpx vitest run tests/ask-document.test.ts && npm run build\n```\n\n## Time estimate\n~3-4 hours."
+    },
+    {
+      "id": "wrytrove-018-wire-note-move-transaction",
+      "title": "feat(notes): wire reviewable note move and wikilink repair transactions into Workbench",
+      "theme": "note-transactions",
+      "status": "ready",
+      "difficulty": "medium",
+      "labels": [
+        "help wanted",
+        "roadmap",
+        "area/workspace"
+      ],
+      "files": [
+        "src/note-transaction.ts",
+        "src/workbench.ts",
+        "tests/note-transaction.test.ts"
+      ],
+      "verify": "npx vitest run tests/note-transaction.test.ts && npm run build",
+      "time_estimate": "~3-4 hours",
+      "body": "## Context\n`src/note-transaction.ts` computes previewable note rename/move plans and flags ambiguous `[[wikilink]]` matches, but is not yet invoked from `src/workbench.ts`.\n\nRuns on **any OS**.\n\n## Acceptance criteria\n- [ ] Add a reviewable Move/Rename note action in `Workbench` using `planNoteMove`\n- [ ] Surface ambiguous stem matches for explicit manual review before committing\n- [ ] Rebuild the note index only after commit succeeds\n\n## How to verify\n```bash\nnpx vitest run tests/note-transaction.test.ts && npm run build\n```\n\n## Time estimate\n~3-4 hours."
+    },
+    {
+      "id": "wrytrove-019-wire-keybindings-custom-editor",
+      "title": "feat(shortcuts): connect custom keybinding resolution from src/keybindings.ts to src/shortcuts.ts",
+      "theme": "keybindings",
+      "status": "ready",
+      "difficulty": "easy",
+      "labels": [
+        "good first issue",
+        "help wanted",
+        "roadmap",
+        "area/editor"
+      ],
+      "files": [
+        "src/keybindings.ts",
+        "src/shortcuts.ts",
+        "tests/i18n-keybindings.test.ts",
+        "tests/shortcuts.test.ts"
+      ],
+      "verify": "npx vitest run tests/i18n-keybindings.test.ts tests/shortcuts.test.ts && npm run build",
+      "time_estimate": "~2 hours",
+      "body": "## Context\n`src/keybindings.ts` defines conflict-checked shortcut maps and serialization helpers that are unit-tested independently but not yet connected to keyboard dispatch in `src/shortcuts.ts`.\n\nRuns on **any OS**.\n\n## Acceptance criteria\n- [ ] Route shortcut lookup through `src/keybindings.ts` defaults while preserving `modShortcut()` invariants\n- [ ] Surface shortcut conflicts deterministically without breaking built-in navigation\n- [ ] Pass `tests/keybindings.test.ts` and `tests/shortcuts.test.ts`\n\n## How to verify\n```bash\nnpx vitest run tests/keybindings.test.ts && npm run build\n```\n\n## Time estimate\n~2 hours."
+    },
+    {
+      "id": "wrytrove-020-wire-locale-i18n",
+      "title": "feat(i18n): wire message formatting and locale bundle selection from src/i18n.ts",
+      "theme": "localization",
+      "status": "backlog",
+      "difficulty": "medium",
+      "labels": [
+        "help wanted",
+        "roadmap",
+        "area/editor"
+      ],
+      "files": [
+        "src/i18n.ts",
+        "src/main.ts",
+        "tests/i18n-keybindings.test.ts"
+      ],
+      "verify": "npx vitest run tests/i18n-keybindings.test.ts && npm run build",
+      "time_estimate": "~3 hours",
+      "body": "## Context\n`src/i18n.ts` provides a unit-tested message catalog and fallback lookup helper that is not yet consumed by `src/main.ts`.\n\n## Acceptance criteria\n- [ ] Add a locale selector in Settings and wire key UI status strings through `src/i18n.ts`\n- [ ] Keep English fallback lossless\n\n## How to verify\n```bash\nnpx vitest run tests/i18n.test.ts && npm run build\n```\n\n## Time estimate\n~3 hours."
+    },
+    {
+      "id": "wrytrove-021-wire-tool-broker",
+      "title": "feat(security): expose workspace trust and sandboxed tool broker gates in Workbench",
+      "theme": "workspace-trust",
+      "status": "backlog",
+      "difficulty": "hard",
+      "labels": [
+        "help wanted",
+        "roadmap",
+        "area/security"
+      ],
+      "files": [
+        "src/tool-broker.ts",
+        "src/workbench.ts",
+        "tests/tool-broker.test.ts"
+      ],
+      "verify": "npx vitest run tests/tool-broker.test.ts && npm run build",
+      "time_estimate": "~4 hours",
+      "body": "## Context\n`src/tool-broker.ts` enforces untrusted-workspace execution denial and environment allowlists in unit tests, and should gate any external command workflow when added to `Workbench`.\n\n## Acceptance criteria\n- [ ] Keep external tool execution disabled by default for untrusted workspaces\n- [ ] Surface explicit trust state per workspace root in `Workbench`\n\n## How to verify\n```bash\nnpx vitest run tests/tool-broker.test.ts && npm run build\n```\n\n## Time estimate\n~4 hours."
     }
   ]
 }

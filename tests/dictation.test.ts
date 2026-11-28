@@ -1,19 +1,26 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   DEFAULT_SPEECH_ENDPOINT,
   DictationEngine,
   LOCAL_SPEECH_ENDPOINTS,
+  defaultDictationDependencies,
   dictationErrorMessage,
   joinDictatedText,
   normalizeChunkMs,
   normalizeSpeechLanguage,
+  remapDictatedSpan,
   speechEndpoint,
   type DictationDependencies,
   type DictationEvents,
   type DictationRecorder,
   type DictationStatus,
 } from '../src/dictation';
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 /** A recorder stub that captures the chunk callback so tests can speak on demand. */
 function recorder() {
@@ -218,5 +225,58 @@ describe('DictationEngine', () => {
     await started;
     expect(engine.getStatus()).toBe('off');
     expect(events.onStatus).not.toHaveBeenCalledWith('listening');
+  });
+});
+
+describe('dictated span remapping and native recorder cycles', () => {
+  it('preserves dictated span offset when edits happen before, inside, or after it', () => {
+    // Document "Hello [world]!" where dictated span is [6, 11) ("world").
+    expect(remapDictatedSpan(6, 5, (pos) => pos + 3)).toEqual({ anchor: 9, length: 5 });
+    // Typing right at the end (11) with left-biased end keeps new typing outside dictated run.
+    expect(remapDictatedSpan(6, 5, (pos, assoc) => (pos === 11 && assoc === -1 ? 11 : pos))).toEqual({ anchor: 6, length: 5 });
+    // Deleting across the span clamps length cleanly to 0.
+    expect(remapDictatedSpan(6, 5, (pos) => Math.min(pos, 4))).toEqual({ anchor: 4, length: 0 });
+  });
+
+  it('cycles native MediaRecorder instances per interval for header-complete chunks', () => {
+    vi.useFakeTimers();
+    const instances: Array<{ state: string; startCalls: number; stopCalls: number; ondataavailable: ((e: { data: Blob }) => void) | null; onstop: (() => void) | null; onerror: ((e: unknown) => void) | null; start: () => void; stop: () => void }> = [];
+    class FakeMediaRecorder {
+      static isTypeSupported() { return true; }
+      state = 'inactive';
+      startCalls = 0;
+      stopCalls = 0;
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: ((e: unknown) => void) | null = null;
+      constructor(_stream: unknown) { instances.push(this); }
+      start() { this.state = 'recording'; this.startCalls++; }
+      stop() {
+        this.state = 'inactive';
+        this.stopCalls++;
+        const blob = new Blob(['chunk'], { type: 'audio/webm' });
+        this.ondataavailable?.({ data: blob });
+        this.onstop?.();
+      }
+    }
+    vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
+    const deps = defaultDictationDependencies(LOCAL_SPEECH_ENDPOINTS[0], 'en');
+    const rec = deps.createRecorder({});
+    const chunks: Blob[] = [];
+    rec.start(2000, (blob) => chunks.push(blob), vi.fn());
+    expect(instances).toHaveLength(1);
+    expect(instances[0].startCalls).toBe(1);
+
+    // First interval elapses -> stops instance 0, emits chunk 0, immediately creates instance 1.
+    vi.advanceTimersByTime(2000);
+    expect(instances[0].stopCalls).toBe(1);
+    expect(chunks).toHaveLength(1);
+    expect(instances).toHaveLength(2);
+    expect(instances[1].startCalls).toBe(1);
+
+    // Manual stop stops instance 1 cleanly without starting instance 2.
+    rec.stop();
+    expect(instances).toHaveLength(2);
+    expect(chunks).toHaveLength(2);
   });
 });

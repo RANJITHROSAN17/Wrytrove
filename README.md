@@ -37,13 +37,13 @@
 
 ## Key Features
 
-- **Plain-File Markdown & Code Editing:** Native Windows file I/O with UTF-8 validation, NUL-byte/surrogate checks, line-ending normalization, outline, minimap, focus mode, and 100+ CodeMirror language modes.
-- **Crash-Safe Draft Journal & 3-Way Review:** Append-only IndexedDB draft journal (`src/recovery-journal.ts`) with a 3-way restore view (disk vs. last saved snapshot vs. newest draft) that never silently overwrites files.
-- **Capability-Gated AI & Verifiable Citations:** Explicit session consent and pre-send byte/hash previews (`src/ai-provider.ts`) for local **Ollama** or **Arena**, plus **Ask-Document Q&A** (`src/ask-document.ts`) that verifies every cited line range and SHA-256 hash—marking unverified claims as `citation unavailable`.
-- **Reviewable Note Move & Link Repair:** `src/note-transaction.ts` previews affected `[[wikilinks]]`, flags ambiguous stem matches for manual review, verifies expected file hashes, and rebuilds the index only after commit.
-- **Untrusted-Workspace Tool Broker:** `src/tool-broker.ts` keeps subprocess execution disabled by default in untrusted workspaces and enforces environment allowlists.
+- **Plain-File Markdown & Code Editing:** Native Windows file I/O with UTF-8/UTF-16 validation, NUL-byte/surrogate checks, line-ending normalization, Markdown preview worker, outline/minimap/ruler, optional smart typography, focus/typewriter/zen modes, and 100+ CodeMirror language modes.
+- **Crash-Safe Draft Journal & 3-Way Review:** Append-only IndexedDB draft journal (`src/recovery-journal.ts`) with a 3-way restore review (disk vs. last saved snapshot vs. newest draft) that never silently overwrites files, plus opt-in desktop AES-256-GCM draft sealing backed by a Windows DPAPI key.
+- **Capability-Gated AI & Selection Review:** Explicit session consent and pre-send byte/hash previews (`src/ai-provider.ts`) for local **Ollama** completions and selection actions or **Arena** website/API workflows, gated by a literal diff preview before applying changes.
+- **Bounded Workspace & Notes Tools:** Multi-root local folder explorer with per-folder revocation (**Settings → Access leases**), bounded literal folder search, large-file streaming window viewer up to 1 GiB (`src/large-file-view.ts`), quick capture, daily notes, daily writing goals, and a local `[[wikilink]]` / `#tag` index.
 - **On-Device Dictation:** `src/dictation.ts` records speech in the app and transcribes it with a speech server on your own computer (`Ctrl+Shift+M` or the toolbar mic). Consent is per-session and never persisted, and the reachable endpoints are three pinned loopback addresses — no audio can be sent to a third party.
-- **Large-File Streaming:** Streams 100–500 MiB files in bounded windows with cancelable worker search (`src/large-file-view.ts`).
+
+> **Internal Foundation Modules (not yet wired into the app UI):** The repository also includes unit-tested foundational modules under `src/` that are **not** yet exposed in the running editor UI—specifically [`src/ask-document.ts`](src/ask-document.ts) (cited document Q&A verification), [`src/note-transaction.ts`](src/note-transaction.ts) (transactional note moves/link rewrites), [`src/tool-broker.ts`](src/tool-broker.ts) (untrusted-workspace subprocess broker), [`src/services/document-store.ts`](src/services/document-store.ts), [`src/keybindings.ts`](src/keybindings.ts), [`src/i18n.ts`](src/i18n.ts), and `src/ai-eval*`. See [`.github/roadmap.json`](.github/roadmap.json) for planned UI integration work.
 
 ---
 
@@ -51,12 +51,11 @@
 
 ```mermaid
 flowchart LR
-  UI["CodeMirror 6 + Workbench UI"] --> Store["DocumentStore & Services"]
-  Store --> Platform["Platform Boundary (platform.ts)"]
+  UI["CodeMirror 6 + Workbench UI"] --> Platform["Platform Boundary (platform.ts)"]
   Platform --> Rust["Tauri 2 Rust Shell (save_transaction.rs, large_file.rs)"]
-  UI --> AI["AI Provider Registry & Ask-Document"]
-  UI --> Journal["Crash-Safe Draft Journal (IndexedDB)"]
-  Rust --> Disk["Plain UTF-8 Files on Disk"]
+  UI --> AI["Ollama FIM/Actions & Arena Panel"]
+  UI --> Journal["Crash-Safe Draft Journal (IndexedDB / DPAPI Seal)"]
+  Rust --> Disk["Plain UTF-8 / UTF-16 Files on Disk"]
 ```
 
 ---
@@ -78,7 +77,7 @@ Measured large-file streaming & cancellation (`node scripts/benchmark-large-file
 
 | Product | Their Best Technical Strengths | Where Wrytrove Stands Out |
 | --- | --- | --- |
-| **Wrytrove** | Tauri 2 + CodeMirror 6 + Rust native FS | Capability-gated AI with verifiable citations, crash-safe draft journal, hash-checked note move transactions, untrusted-workspace tool broker |
+| **Wrytrove** | Tauri 2 + CodeMirror 6 + Rust native FS | Capability-gated AI with literal diff review, crash-safe draft journal & 3-way restore, folder access leases, loopback-only dictation |
 | **VS Code / Zed** | Mature LSP/extension ecosystems; Zed's GPU-rendered Rust UI | Zero-telemetry local-first Markdown without account/extension-marketplace supply-chain exposure |
 | **Notepad++** | Ultra-fast native Win32/Scintilla startup & large-file handling | Built-in Markdown preview, wikilink/backlink index, 3-way recovery review, and capability-gated AI |
 | **MarkText / Joplin** | Rich WYSIWYG Markdown (MarkText); E2EE sync & plugins (Joplin) | Plain-file portability (no SQLite lock-in), pre-send AI byte/hash preview, and signed/attested release provenance |

@@ -1,3 +1,6 @@
+import { isTauri } from '@tauri-apps/api/core';
+import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
+
 /**
  * Dictation. Audio is captured in the webview and transcribed by a speech server running on this
  * computer, so nothing is uploaded. The endpoints below are an exact, audited allow-list of loopback
@@ -195,20 +198,37 @@ export class DictationEngine {
 
   private async handleChunk(audio: Blob): Promise<void> {
     // A recorder can flush a final empty chunk as it shuts down; transcribing it would add nothing.
-    if (audio.size === 0) return;
+    // Also ignore chunks arriving after stop() or failure.
+    if (this.status !== 'listening' || audio.size === 0) return;
     try {
       const text = (await this.deps.transcribe(audio)).trim();
-      if (text) this.events.onText(text);
+      if (text && this.status === 'listening') this.events.onText(text);
     } catch (error) {
-      this.fail(error);
+      if (this.status === 'listening') this.fail(error);
     }
   }
+}
+
+/**
+ * Remap the active dictated run `[anchor, anchor + length)` across a document edit so text typed
+ * before or after the run is preserved while subsequent chunks append cleanly.
+ */
+export function remapDictatedSpan(
+  anchor: number,
+  length: number,
+  mapPos: (pos: number, assoc?: -1 | 1) => number,
+): { anchor: number; length: number } {
+  const start = mapPos(anchor, 1);
+  const end = mapPos(anchor + length, -1);
+  return { anchor: start, length: Math.max(0, end - start) };
 }
 
 function releaseStream(stream: unknown): void {
   const tracks = (stream as MediaStream | null)?.getTracks?.();
   tracks?.forEach((track) => track.stop());
 }
+
+const transport = () => (isTauri() ? tauriFetch : fetch);
 
 /** Default dependencies, resolved lazily so a missing API is reported rather than thrown at import. */
 export function defaultDictationDependencies(endpoint: LocalSpeechEndpoint, language: string): DictationDependencies {
@@ -219,23 +239,69 @@ export function defaultDictationDependencies(endpoint: LocalSpeechEndpoint, lang
       return media.getUserMedia({ audio: true });
     },
     createRecorder: (stream) => {
-      const Recorder = window.MediaRecorder;
+      const Recorder = (globalThis as { window?: { MediaRecorder?: typeof MediaRecorder } }).window?.MediaRecorder ?? globalThis.MediaRecorder;
       if (!Recorder) throw new Error('This build cannot record audio.');
-      const recorder = new Recorder(stream as MediaStream);
+      // Native MediaRecorder writes the WebM/OGG container header only in the first chunk of a
+      // single long `start(timesliceMs)` session, causing chunks 2+ to fail speech-server decoding.
+      // Stopping and restarting a fresh recorder per interval yields header-complete chunks while
+      // leaving test doubles without `MediaRecorder.isTypeSupported` on `start(timesliceMs)`.
+      const nativeMediaRecorder = typeof (Recorder as { isTypeSupported?: unknown }).isTypeSupported === 'function';
+      if (!nativeMediaRecorder) {
+        const recorder = new Recorder(stream as MediaStream);
+        return {
+          start: (timesliceMs, onChunk, onFailure) => {
+            recorder.ondataavailable = (event) => { if (event.data.size > 0) onChunk(event.data); };
+            recorder.onerror = (event) => onFailure((event as ErrorEvent).error ?? new Error('Recording failed.'));
+            recorder.start(timesliceMs);
+          },
+          stop: () => { if (recorder.state !== 'inactive') recorder.stop(); },
+        };
+      }
+      let active = false;
+      let current: MediaRecorder | null = null;
+      let cycleTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearTimer = () => {
+        if (cycleTimer !== null) {
+          globalThis.clearTimeout(cycleTimer);
+          cycleTimer = null;
+        }
+      };
+      const startCycle = (timesliceMs: number, onChunk: (audio: Blob) => void, onFailure: (error: unknown) => void) => {
+        if (!active) return;
+        const recorder = new Recorder(stream as MediaStream);
+        current = recorder;
+        recorder.ondataavailable = (event) => { if (event.data.size > 0) onChunk(event.data); };
+        recorder.onerror = (event) => {
+          active = false;
+          clearTimer();
+          onFailure((event as ErrorEvent).error ?? new Error('Recording failed.'));
+        };
+        recorder.onstop = () => {
+          if (active && current === recorder) startCycle(timesliceMs, onChunk, onFailure);
+        };
+        recorder.start();
+        cycleTimer = globalThis.setTimeout(() => {
+          if (active && current === recorder && recorder.state !== 'inactive') recorder.stop();
+        }, timesliceMs);
+      };
       return {
         start: (timesliceMs, onChunk, onFailure) => {
-          recorder.ondataavailable = (event) => { if (event.data.size > 0) onChunk(event.data); };
-          recorder.onerror = (event) => onFailure((event as ErrorEvent).error ?? new Error('Recording failed.'));
-          recorder.start(timesliceMs);
+          active = true;
+          startCycle(timesliceMs, onChunk, onFailure);
         },
-        stop: () => { if (recorder.state !== 'inactive') recorder.stop(); },
+        stop: () => {
+          active = false;
+          clearTimer();
+          if (current && current.state !== 'inactive') current.stop();
+          current = null;
+        },
       };
     },
     transcribe: async (audio) => {
       const request = endpoint.build(audio, language);
       const headers: Record<string, string> = {};
       if (request.contentType) headers['Content-Type'] = request.contentType;
-      const response = await fetch(endpoint.url, { method: 'POST', body: request.body, headers });
+      const response = await transport()(endpoint.url, { method: 'POST', body: request.body, headers });
       if (!response.ok) throw new Error(`The speech server answered ${response.status}. Check that it is running and has a model loaded.`);
       const payload: unknown = await response.json().catch(() => null);
       const text = endpoint.parse(payload);

@@ -121,3 +121,26 @@ export function paragraphAround(text: string, position: number): { from: number;
 export function focusRange(text: string, position: number, scope: FocusSettings['scope']): { from: number; to: number } {
   return scope === 'sentence' ? sentenceAround(text, position) : paragraphAround(text, position);
 }
+
+export interface TypewriterScrollInput {
+  blockTop: number;
+  blockHeight: number;
+  docTopOffset: number;
+  clientHeight: number;
+  scrollHeight: number;
+  currentScrollTop: number;
+}
+
+/**
+ * Compute the target `scrollTop` that places the active line's vertical midpoint at the middle of
+ * the viewport, accounting for `.cm-content` top padding without double-counting `scrollTop`.
+ * Returns `null` when no scroll adjustment (> 4 px) is needed or the viewport has zero height.
+ */
+export function computeTypewriterScrollTop(input: TypewriterScrollInput): number | null {
+  const { blockTop, blockHeight, docTopOffset, clientHeight, scrollHeight, currentScrollTop } = input;
+  if (clientHeight <= 0) return null;
+  const maxScroll = Math.max(0, scrollHeight - clientHeight);
+  const lineCenter = docTopOffset + blockTop + blockHeight / 2;
+  const desired = Math.max(0, Math.min(maxScroll, lineCenter - clientHeight / 2));
+  return Math.abs(desired - currentScrollTop) > 4 ? desired : null;
+}

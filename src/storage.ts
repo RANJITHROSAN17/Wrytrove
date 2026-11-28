@@ -57,12 +57,16 @@ export const defaults: Settings = {
 export const SETTINGS_KEY = 'wrytrove.settings.v1';
 /** Read-only compatibility for settings saved before the Wrytrove rename. */
 export const LEGACY_SETTINGS_KEY = 'morrow.settings.v1';
+export const MIN_FONT_SIZE = 12;
+export const MAX_FONT_SIZE = 24;
 export interface SavedDocument {
   id: string;
   name: string;
   path: string | null;
   text: string;
   savedText: string | null;
+  /** True when plaintext was omitted from the unencrypted snapshot because sealed journal drafts hold it. */
+  textRedacted?: boolean;
   encoding: TextEncoding;
   savedEncoding: TextEncoding;
   lineEnding: LineEnding;
@@ -93,7 +97,7 @@ export function loadSettings(): LoadedSettings {
         wrap: typeof saved.wrap === 'boolean' ? saved.wrap : defaults.wrap,
         recovery: typeof saved.recovery === 'boolean' ? saved.recovery : defaults.recovery,
         recoveryEncryption: saved.recoveryEncryption === true,
-        fontSize: typeof saved.fontSize === 'number' && Number.isFinite(saved.fontSize) ? Math.min(22, Math.max(11, saved.fontSize)) : defaults.fontSize,
+        fontSize: typeof saved.fontSize === 'number' && Number.isFinite(saved.fontSize) ? Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, Math.trunc(saved.fontSize))) : defaults.fontSize,
         tabSize: saved.tabSize === 2 || saved.tabSize === 8 ? saved.tabSize : 4,
         // Old versions wrote this flag. Ignore it even if a failed write left true behind.
         aiEnabled: false,
@@ -116,7 +120,8 @@ export function loadSettings(): LoadedSettings {
           format: DAILY_FORMATS.some((entry) => entry.id === saved.daily?.format) ? saved.daily!.format : 'yyyy-mm-dd',
           template: typeof saved.daily?.template === 'string' && saved.daily.template.length <= 50_000 ? saved.daily.template : DEFAULT_DAILY_TEMPLATE,
           // A stored folder is used to build a path inside the workspace, so it must stay relative.
-          folder: typeof saved.daily?.folder === 'string' && isSafeRelativePath(saved.daily.folder) ? saved.daily.folder : 'Daily',
+          // An empty string means the workspace root and must round-trip cleanly.
+          folder: typeof saved.daily?.folder === 'string' && (saved.daily.folder === '' || isSafeRelativePath(saved.daily.folder)) ? saved.daily.folder : 'Daily',
         },
         capturePath: typeof saved.capturePath === 'string' && saved.capturePath.length <= 200 ? saved.capturePath : '',
         // Consent is never read back from storage; only the server choice is remembered.
@@ -173,6 +178,7 @@ export function isValidSession(value: unknown): value is Session {
     if (doc.lineEnding != null && !endings.has(doc.lineEnding)) return false;
     if (doc.savedLineEnding != null && !endings.has(doc.savedLineEnding)) return false;
     if (doc.mixedLineEndings != null && typeof doc.mixedLineEndings !== 'boolean') return false;
+    if (doc.textRedacted != null && typeof doc.textRedacted !== 'boolean') return false;
     if (doc.sample != null && typeof doc.sample !== 'boolean') return false;
     if (doc.wasBrowserFile != null && typeof doc.wasBrowserFile !== 'boolean') return false;
     if (doc.selection != null && (!Number.isInteger(doc.selection) || doc.selection < 0 || doc.selection > doc.text.length)) return false;

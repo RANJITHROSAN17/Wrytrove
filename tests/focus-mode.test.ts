@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { defaultFocus, focusAnnouncement, focusClassList, focusLabel, focusRange, isAnyFocusActive, paragraphAround, sanitizeFocus, sentenceAround, typewriterPadding } from '../src/focus-mode';
+import { computeTypewriterScrollTop, defaultFocus, focusAnnouncement, focusClassList, focusLabel, focusRange, isAnyFocusActive, paragraphAround, sanitizeFocus, sentenceAround, typewriterPadding } from '../src/focus-mode';
 
 describe('focus mode state', () => {
   it('defaults to a free layout and sanitizes stored values', () => {
@@ -61,5 +61,58 @@ describe('sentence and paragraph ranges', () => {
   it('clamps an out-of-range position instead of throwing', () => {
     expect(sentenceAround('abc', 99)).toEqual({ from: 0, to: 3 });
     expect(sentenceAround('abc', -5)).toEqual({ from: 0, to: 3 });
+  });
+});
+
+describe('typewriter scroll centering', () => {
+  it('centers the line midpoint without double-counting currentScrollTop', () => {
+    // Document line is at blockTop=1200 (height=20) inside a scrolled viewport (clientHeight=600,
+    // padding-top/docTopOffset=268, currentScrollTop=900). Target is 268 + 1210 - 300 = 1178.
+    expect(computeTypewriterScrollTop({
+      blockTop: 1200,
+      blockHeight: 20,
+      docTopOffset: 268,
+      clientHeight: 600,
+      scrollHeight: 2400,
+      currentScrollTop: 900,
+    })).toBe(1178);
+  });
+
+  it('returns null when delta is within 4px or viewport is zero-height', () => {
+    expect(computeTypewriterScrollTop({
+      blockTop: 1200,
+      blockHeight: 20,
+      docTopOffset: 268,
+      clientHeight: 600,
+      scrollHeight: 2400,
+      currentScrollTop: 1176,
+    })).toBeNull();
+    expect(computeTypewriterScrollTop({
+      blockTop: 200,
+      blockHeight: 20,
+      docTopOffset: 0,
+      clientHeight: 0,
+      scrollHeight: 1000,
+      currentScrollTop: 0,
+    })).toBeNull();
+  });
+
+  it('clamps scrollTop to [0, scrollHeight - clientHeight]', () => {
+    expect(computeTypewriterScrollTop({
+      blockTop: 20,
+      blockHeight: 20,
+      docTopOffset: 0,
+      clientHeight: 600,
+      scrollHeight: 2000,
+      currentScrollTop: 100,
+    })).toBe(0);
+    expect(computeTypewriterScrollTop({
+      blockTop: 1950,
+      blockHeight: 20,
+      docTopOffset: 0,
+      clientHeight: 600,
+      scrollHeight: 2000,
+      currentScrollTop: 800,
+    })).toBe(1400);
   });
 });

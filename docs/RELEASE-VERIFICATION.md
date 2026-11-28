@@ -59,9 +59,9 @@ The `MORROW_` names that remain are existing repository settings. Renaming them 
 GitHub stores an artifact attestation for the installer, both lockfiles and the generated SBOM inputs. The release also includes an `attestations/` bundle for each subject, so provenance can be checked offline after downloading the bundle. With a GitHub CLI version that supports artifact attestations:
 
 ```bash
-gh attestation verify Wrytrove_0.4.0_x64-setup.exe \
-  --repo RANJITHROSAN17/morrow-editor \
-  --bundle attestations/Wrytrove_0.4.0_x64-setup.exe.intoto.jsonl
+gh attestation verify Wrytrove_0.5.0_x64-setup.exe \
+  --repo RANJITHROSAN17/Wrytrove \
+  --bundle attestations/Wrytrove_0.5.0_x64-setup.exe.intoto.jsonl
 ```
 
 The `--bundle` form needs no GitHub token and checks the signed SLSA provenance statement locally. Repeat it for `package-lock.json`, `Cargo.lock`, `npm-sbom.cdx.json` and `cargo-metadata.json` when auditing those subjects. The attached `RELEASE-MANIFEST.json` records the exact source commit, tag, signing mode and SHA-256 values. `PROVENANCE.md` repeats the same information in a human-readable form.
