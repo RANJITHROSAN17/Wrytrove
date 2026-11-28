@@ -28,6 +28,21 @@ export function tabsToCloseRight<T extends { id: string }>(docs: readonly T[], p
   return docs.slice(index + 1);
 }
 
+export function chooseSplitDocId<T extends { id: string }>(
+  docs: readonly T[],
+  activeId: string,
+  preferredId?: string | null,
+): string | null {
+  if (!docs.length) return null;
+  if (preferredId && docs.some((doc) => doc.id === preferredId)) return preferredId;
+  const activeIndex = docs.findIndex((doc) => doc.id === activeId);
+  if (docs.length >= 2) {
+    const fallbackIndex = activeIndex >= 0 ? (activeIndex + 1) % docs.length : 0;
+    return docs[fallbackIndex].id;
+  }
+  return docs[0].id;
+}
+
 export interface CompareSourceInput {
   id: string;
   name: string;

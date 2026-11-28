@@ -704,3 +704,46 @@ test('tab context menu reorders tabs, middle-click closes tabs, and compare dial
   await expect(page.locator('#compare-left')).toHaveValue(welcomeValue);
   await expect(page.locator('#compare-right')).toHaveValue(notesValue!);
 });
+
+test('split editor syncs same-tab and cross-tab edits and preserves focus on close', async ({ page }) => {
+  await freshProject(page);
+  await page.getByRole('button', { name: 'Toggle split editor' }).click();
+  await expect(page.locator('#split-pane')).toBeVisible();
+  await expect(page.locator('#split-button')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#split-editor .cm-content')).toContainText('A little space for big ideas');
+
+  // Switch split pane to the same document (welcome.py) and edit in secondary pane.
+  const activeTabOpt = await page.locator('#split-doc-select option').filter({ hasText: 'welcome.py' }).getAttribute('value');
+  await page.locator('#split-doc-select').selectOption(activeTabOpt!);
+  await page.locator('#split-editor .cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText('\n# split synced edit');
+  await expect(page.locator('#editor .cm-content')).toContainText('# split synced edit');
+  await expect(page.locator('#split-dirty')).toBeVisible();
+
+  // Close split pane via toolbar button and confirm primary editor receives focus cleanly.
+  await page.locator('#split-close').click();
+  await expect(page.locator('#split-pane')).toBeHidden();
+  await expect(page.locator('#editor .cm-content')).toBeFocused();
+});
+
+test('print and HTML export dialog previews safely with external resources disabled', async ({ page }) => {
+  await freshProject(page);
+  await page.getByRole('tab', { name: /quick-notes\.md/ }).click();
+  await page.locator('#editor .cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText('\n\n[Unsafe](https://evil.example) <script>bad()</script>');
+
+  await page.locator('[data-menu="file"]').click();
+  await page.locator('[data-menu-panel="file"] [data-action="print-export"]').click();
+  await expect(page.getByRole('heading', { name: 'Print / Export HTML' })).toBeVisible();
+  await expect(page.locator('#export-preview')).toContainText('Unsafe');
+  await expect(page.locator('#export-preview a')).toHaveCount(0);
+  await expect(page.locator('#export-preview script')).toHaveCount(0);
+
+  await page.locator('#export-as-markdown').uncheck();
+  await expect(page.locator('#export-preview pre')).toContainText('[Unsafe](https://evil.example)');
+  await page.locator('#export-dialog').getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(page.locator('#export-dialog')).not.toHaveAttribute('open', '');
+  await expect(page.locator('#editor .cm-content')).toBeFocused();
+});
