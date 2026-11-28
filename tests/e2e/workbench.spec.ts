@@ -559,3 +559,33 @@ test('custom keybindings, locale RTL switching, ask-document zero-match, and rev
   await page.locator('#move-note-commit').click();
   await expect(page.locator('#toast')).toContainText('docs/moved-readme.md');
 });
+
+test('workspace roots default to untrusted and surface explicit trust controls per root', async ({ page }) => {
+  await freshProject(page);
+  await openFolder(page);
+
+  const badge = page.getByRole('button', { name: 'Workspace trust for demo-project: untrusted' });
+  await expect(badge).toBeVisible();
+  await expect(badge).toHaveText('Untrusted');
+
+  await badge.click();
+  await expect(page.getByRole('heading', { name: 'Workspace trust & external tools' })).toBeVisible();
+  await expect(page.locator('#workspace-trust-list')).toContainText('demo-project · Untrusted');
+
+  await page.getByRole('button', { name: 'Trust folder demo-project' }).click();
+  await expect(page.getByRole('heading', { name: 'Trust folder “demo-project”?' })).toBeVisible();
+  await page.locator('#confirm-actions').getByRole('button', { name: 'Trust folder', exact: true }).click();
+
+  await expect(page.locator('#workspace-trust-list')).toContainText('demo-project · Trusted');
+  await expect(page.getByRole('button', { name: 'Workspace trust for demo-project: trusted' })).toHaveText('Trusted');
+
+  await page.getByRole('button', { name: 'Mark untrusted and revoke demo-project' }).click();
+  await expect(page.locator('#workspace-trust-list')).toContainText('demo-project · Untrusted');
+  await expect(page.getByRole('button', { name: 'Workspace trust for demo-project: untrusted' })).toHaveText('Untrusted');
+  await page.locator('#workspace-trust-dialog .modal-actions button').click();
+
+  // Removing and reopening the folder starts untrusted again.
+  await page.getByRole('button', { name: 'Remove folder demo-project from workspace' }).click();
+  await openFolder(page);
+  await expect(page.getByRole('button', { name: 'Workspace trust for demo-project: untrusted' })).toBeVisible();
+});
