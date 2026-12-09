@@ -29,6 +29,8 @@ import {
 } from './tool-broker';
 import { MAX_WORKSPACE_ROOTS, MAX_SEARCH_RESULTS, createWorkspaceEntry, listWorkspaceDirectory, readWorkspaceFile, pickWorkspace, rankWorkspaceFiles, searchOpenDocuments, searchWorkspace, walkWorkspace, validateNewEntryName, type DirectoryListing, type NewWorkspaceEntryKind, type OpenSearchDocument, type SearchScope, type UnifiedSearchResult, type WorkspaceDirectory, type WorkspaceFile } from './workspace';
 import { applyWorkspaceReplacePlan, planWorkspaceReplace, type PlannedFileReplace, type WorkspaceReplacePlan } from './workspace-replace';
+import { McpRegistry, sanitizeMcpServers, type McpServerConfig, type McpServerStatus, type McpTransport } from './mcp';
+import { createMcpTransportFactory, readMcpDiagnostics, stopAllMcpServers } from './mcp-transport';
 
 import type { WorkbenchCommand } from './services/types';
 
@@ -78,6 +80,9 @@ export interface WorkbenchHost {
   syncCleanOpenFile?(entry: WorkspaceFile, bytes: Uint8Array, nextText: string, expectedHash?: string): Promise<void> | void;
   recentPaths(): string[];
   switchDocument(id: string): void;
+  /** MCP server configuration, owned by settings (`src/mcp.ts` decisions, UI in this class). */
+  mcpServers?(): readonly McpServerConfig[];
+  saveMcpServers?(servers: readonly McpServerConfig[]): void;
 }
 
 type QuickItem =
@@ -179,8 +184,41 @@ export class Workbench {
   } | null = null;
   private movingNote = false;
   private readonly trustGate = new WorkspaceTrustGate();
+  private mcp: McpRegistry | null = null;
+  private mcpRevokedText = '';
 
   constructor(private readonly host: WorkbenchHost) { this.bind(); }
+
+  /**
+   * The MCP registry is created on first use, because its transport factory returns `null` in a
+   * browser preview (no native process) and building it eagerly would hide that fact from the UI.
+   */
+  /**
+   * The registry for callers outside this class (the Ask flow), or `null` in a browser preview and
+   * whenever no server is connected.
+   */
+  mcpRegistryForTools(): McpRegistry | null {
+    const registry = this.mcpRegistry();
+    return registry && registry.statuses().some((status) => status.state === 'ready') ? registry : null;
+  }
+
+  /** The workspace id a tool call is charged to: the first trusted root, or `null`. */
+  trustedWorkspaceId(): string | null {
+    const root = this.roots.find((item) => this.trustGate.getTrust(this.workspaceTrustId(item)) === 'trusted');
+    return root ? this.workspaceTrustId(root) : null;
+  }
+
+  private mcpRegistry(): McpRegistry | null {
+    if (this.mcp) return this.mcp;
+    const factory = createMcpTransportFactory();
+    if (!factory) return null;
+    this.mcp = new McpRegistry({
+      trust: this.trustGate,
+      broker: this.trustGate.broker,
+      createTransport: (server: McpServerConfig): McpTransport => factory(server),
+    });
+    return this.mcp;
+  }
 
   async action(name: string): Promise<boolean> {
     switch (name) {
@@ -360,6 +398,7 @@ export class Workbench {
     const hadRoots = this.roots.length > 0;
     this.folderGeneration++; this.roots = [];
     this.trustGate.clear();
+    void this.stopMcp('Workspace closed; MCP servers were stopped.');
     if (hadRoots) this.host.onIndexChanged(true);
     this.updateWorkspaceHeading();
     $('#workspace-tree').replaceChildren(); $('#workspace-tree-status').textContent = '';
@@ -370,6 +409,7 @@ export class Workbench {
     if (!this.roots.includes(root)) return;
     this.folderGeneration++; this.roots = this.roots.filter((item) => item !== root);
     this.trustGate.unregisterWorkspace(this.workspaceTrustId(root));
+    void this.stopMcp('A folder was removed from the workspace; MCP servers were stopped.');
     this.host.onIndexChanged(true);
     this.invalidateWorkspaceSearch('Workspace changed; run the search again.');
     this.quickController?.abort(); this.quickGeneration++;
@@ -1258,6 +1298,16 @@ export class Workbench {
       || (error instanceof Error && /does not exist\.$/u.test(error.message));
   }
 
+  /** Absolute path of a root-relative path for a native root, or `null` for a browser root. */
+  private absoluteWorkspacePath(root: WorkspaceRootState, relative: string): string | null {
+    if (root.folder.kind !== 'native') return null;
+    const base = root.folder.path.replace(/[\\/]+$/u, '');
+    // Keep the root's own separator style: Windows paths use `\\`, POSIX paths use `/`, and a
+    // hard-coded separator would make the comparison fail on one of them.
+    const separator = base.includes('\\') && !base.includes('/') ? '\\' : '/';
+    return `${base}${separator}${relative.split('/').join(separator)}`;
+  }
+
   private async findFile(root: WorkspaceRootState, relative: string): Promise<WorkspaceFile | null> {
     const segments = relative.split('/').filter(Boolean);
     const name = segments.pop();
@@ -1416,6 +1466,8 @@ export class Workbench {
     } else {
       const stopped = this.trustGate.broker.revokeWorkspace(workspaceId);
       this.trustGate.setTrust(workspaceId, 'untrusted');
+      this.mcpRevokedText = this.mcp ? 'Workspace marked untrusted; every MCP server was stopped and every tool approval was forgotten.' : '';
+      void this.stopMcp(this.mcpRevokedText);
       this.host.toast(`Marked “${labelText}” untrusted${stopped ? ` and stopped ${stopped} active tool(s)` : ''}.`);
     }
     this.renderTree();
@@ -1549,9 +1601,14 @@ export class Workbench {
         }
       }
       const plan = planNoteMove({ oldPath, newPath, files: snapshots });
-      const dirtyPaths = new Set((this.host.dirtyWorkspacePaths?.() ?? []).map((p) => p.toLowerCase()));
-      const involved = [plan.oldPath, plan.newPath, ...new Set(plan.affectedLinks.map((e) => e.sourcePath))];
-      const dirtyHit = involved.find((p) => dirtyPaths.has(p.toLowerCase()));
+      // Compare absolute paths, not folder-relative ones. The host reports real file paths while the
+      // plan speaks in root-relative paths, so comparing them directly never matched and an unsaved
+      // edit could be overwritten by a move that thought the file was clean.
+      const dirtyPaths = new Set((this.host.dirtyWorkspacePaths?.() ?? []).map((p) => comparablePath(p)));
+      const involved = [plan.oldPath, plan.newPath, ...new Set(plan.affectedLinks.map((e) => e.sourcePath))]
+        .map((relative) => this.absoluteWorkspacePath(selected.root, relative))
+        .filter((path): path is string => !!path);
+      const dirtyHit = involved.find((p) => dirtyPaths.has(comparablePath(p)));
       if (dirtyHit) {
         this.invalidateMovePlan(`Save or discard unsaved edits in “${dirtyHit}” before moving notes.`);
         return;
@@ -1684,9 +1741,11 @@ export class Workbench {
   private async commitMoveNote(): Promise<void> {
     if (this.movingNote || !this.movePlanState) return;
     const { root, plan, encodingByPath } = this.movePlanState;
-    const dirtyPaths = new Set((this.host.dirtyWorkspacePaths?.() ?? []).map((p) => p.toLowerCase()));
-    const touched = [plan.oldPath, plan.newPath, ...new Set(plan.affectedLinks.filter((e) => e.accepted).map((e) => e.sourcePath))];
-    const dirtyHit = touched.find((p) => dirtyPaths.has(p.toLowerCase()));
+    const dirtyPaths = new Set((this.host.dirtyWorkspacePaths?.() ?? []).map((p) => comparablePath(p)));
+    const touched = [plan.oldPath, plan.newPath, ...new Set(plan.affectedLinks.filter((e) => e.accepted).map((e) => e.sourcePath))]
+      .map((relative) => this.absoluteWorkspacePath(root, relative))
+      .filter((path): path is string => !!path);
+    const dirtyHit = touched.find((p) => dirtyPaths.has(comparablePath(p)));
     if (dirtyHit) {
       $('#move-note-status').textContent = `Save or discard unsaved edits in “${dirtyHit}” before committing.`;
       return;
@@ -1721,7 +1780,209 @@ export class Workbench {
     }
   }
 
-  /** Re-list one root's top level so a newly created note appears in the tree immediately. */
+  /* ------------------------------------------------------------------------------------------ *
+   * MCP servers: configuration, connection and per-tool approval.
+   * ------------------------------------------------------------------------------------------ */
+
+  /**
+   * Render the MCP section.
+   *
+   * The panel is deliberately loud about the two things that make MCP different from every other
+   * setting: a server is a program, and a tool call leaves the editor. So it shows the exact
+   * executable path or URL, the trust state of every folder, and a checkbox per tool that starts
+   * unchecked and is never remembered.
+   */
+  renderMcpPanel(message = this.mcpRevokedText): void {
+    const list = $('#mcp-server-list');
+    const status = $('#mcp-status');
+    const servers = this.host.mcpServers?.() ?? [];
+    list.replaceChildren();
+    const registry = this.mcpRegistry();
+    if (!registry) {
+      status.textContent = 'MCP servers run only in the Windows desktop app. Everything else in this panel needs the desktop build.';
+      return;
+    }
+    const roots = this.roots.map((root) => ({ id: this.workspaceTrustId(root), label: this.rootLabel(root), trust: this.trustGate.getTrust(this.workspaceTrustId(root)) }));
+    const trustedRoot = roots.find((root) => root.trust === 'trusted');
+    if (message) status.textContent = message;
+
+    if (!servers.length) {
+      const empty = element('li');
+      empty.textContent = 'No servers configured. Add one to give the assistant tools such as “search my notes”.';
+      list.append(empty);
+    }
+
+    for (const server of servers) {
+      const item = element('li');
+      const head = element('div', 'mcp-server-head');
+      const name = element('strong');
+      name.textContent = server.label;
+      const kind = element('span', 'mcp-state');
+      kind.textContent = server.kind === 'stdio' ? 'stdio · a program on this computer' : 'HTTP · a URL';
+      const state = element('span', 'mcp-state');
+      const current = registry.statuses().find((entry) => entry.serverId === server.id);
+      state.textContent = current ? current.state : server.enabled ? 'not connected' : 'disabled';
+      if (current?.state === 'ready') state.classList.add('ready');
+      if (current?.state === 'failed') state.classList.add('failed');
+      head.append(name, kind, state);
+
+      const target = element('small');
+      target.textContent = server.target;
+      target.setAttribute('dir', 'ltr');
+
+      const warnings: HTMLElement[] = [];
+      if (server.kind === 'stdio' && !trustedRoot) {
+        const warning = element('p', 'mcp-warning');
+        warning.textContent = roots.length
+          ? 'Every folder in this workspace is untrusted. Mark one trusted before connecting: a stdio server is a program.'
+          : 'Open and trust a folder before connecting a server. Nothing here runs without a trusted workspace.';
+        warnings.push(warning);
+      }
+
+      const actions = element('div', 'mcp-form-actions');
+      const connect = document.createElement('button');
+      connect.type = 'button';
+      connect.className = 'text-button';
+      connect.textContent = current?.state === 'ready' ? 'Disconnect' : 'Connect';
+      connect.addEventListener('click', () => {
+        void (current?.state === 'ready' ? this.disconnectMcp(server.id) : this.connectMcp(server, trustedRoot?.id));
+      });
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'text-button';
+      remove.textContent = 'Remove';
+      remove.addEventListener('click', () => { void this.removeMcp(server); });
+      actions.append(connect, remove);
+
+      item.append(head, target, ...warnings);
+
+      if (current?.state === 'ready') {
+        const tools = registry.tools(server.id);
+        const toolList = element('div');
+        toolList.style.display = 'grid';
+        toolList.style.gap = '4px';
+        if (!tools.length) {
+          const none = element('small');
+          none.textContent = 'This server lists no tools.';
+          toolList.append(none);
+        }
+        for (const tool of tools) {
+          const row = element('label', 'mcp-tool');
+          const box = document.createElement('input');
+          box.type = 'checkbox';
+          box.checked = registry.consent.has(server.id, tool.name);
+          box.setAttribute('aria-label', `Allow ${tool.name} on ${server.label}`);
+          box.addEventListener('change', () => {
+            if (box.checked) {
+              registry.consent.grant(server.id, tool.name);
+              status.textContent = `Approved “${tool.name}” for this session. Approval is forgotten when the app closes or the workspace is untrusted.`;
+            } else {
+              registry.consent.revoke(server.id, tool.name);
+              status.textContent = `Revoked “${tool.name}”.`;
+            }
+          });
+          const copy = element('span');
+          const strong = document.createElement('strong');
+          strong.textContent = tool.name;
+          const detail = document.createElement('small');
+          const flags = [tool.destructive ? 'can change things outside Wrytrove' : 'read-only per the server', tool.openWorld ? 'may reach the network' : 'local per the server'];
+          detail.textContent = `${tool.description || 'No description given.'} · ${flags.join(' · ')}`;
+          copy.append(strong, detail);
+          row.append(box, copy);
+          toolList.append(row);
+        }
+        item.append(toolList);
+      }
+
+      if (current?.error) {
+        const error = element('p', 'mcp-warning');
+        error.textContent = current.error;
+        item.append(error);
+      }
+      item.append(actions);
+      list.append(item);
+    }
+  }
+
+  private updateMcpFormHints(): void {
+    const kind = $<HTMLSelectElement>('#mcp-kind').value;
+    $<HTMLInputElement>('#mcp-target').placeholder = kind === 'http'
+      ? 'http://127.0.0.1:9000/mcp'
+      : 'C:\\Tools\\my-mcp-server.exe';
+    $('#mcp-form-status').textContent = kind === 'http'
+      ? 'The URL is contacted directly. Requests carry no cookies or file paths.'
+      : 'The program runs with a filtered environment (PATH, LANG and a few system variables) and no shell.';
+  }
+
+  private openMcpForm(): void {
+    if (!this.mcpRegistry()) {
+      $('#mcp-status').textContent = 'MCP servers run only in the Windows desktop app.';
+      return;
+    }
+    $<HTMLInputElement>('#mcp-target').value = '';
+    $<HTMLInputElement>('#mcp-label').value = '';
+    $('#mcp-form-status').textContent = '';
+    $('#mcp-form').hidden = false;
+    this.updateMcpFormHints();
+    $<HTMLInputElement>('#mcp-target').focus();
+  }
+
+  private saveMcpForm(): void {
+    const servers = this.host.mcpServers?.() ?? [];
+    const kind = $<HTMLSelectElement>('#mcp-kind').value === 'http' ? 'http' : 'stdio';
+    // Reuse the validator that guards stored configuration, so a value that saves is a value that
+    // loads. An id is derived once and never changes, so consent cannot be inherited by a new server.
+    const candidate = sanitizeMcpServers([{
+      id: `mcp${servers.length + 1}-${Date.now().toString(36).slice(-4)}`,
+      label: $<HTMLInputElement>('#mcp-label').value,
+      kind,
+      target: $<HTMLInputElement>('#mcp-target').value,
+      enabled: true,
+    }]);
+    if (!candidate.length) {
+      $('#mcp-form-status').textContent = 'Enter the executable path or the http(s) URL of an MCP server.';
+      return;
+    }
+    this.host.saveMcpServers?.([...servers, ...candidate]);
+    $('#mcp-form').hidden = true;
+    this.renderMcpPanel(`Saved “${candidate[0].label}”. Connect it when the workspace is trusted.`);
+  }
+
+  private async connectMcp(server: McpServerConfig, workspaceId: string | undefined): Promise<void> {
+    const registry = this.mcpRegistry();
+    if (!registry || !workspaceId) return;
+    $('#mcp-status').textContent = `Connecting to “${server.label}”…`;
+    try {
+      const status: McpServerStatus = await registry.connect(workspaceId, server);
+      this.renderMcpPanel(`Connected to “${server.label}” · ${status.toolCount} tool(s). Nothing runs until you approve a tool.`);
+    } catch (error) {
+      const diagnostics = await readMcpDiagnostics(server.id);
+      const tail = diagnostics?.stderr.length ? `\nServer output: ${diagnostics.stderr.slice(-3).join(' / ')}` : '';
+      this.renderMcpPanel(`Could not connect to “${server.label}”: ${this.error(error)}${tail}`);
+    }
+  }
+
+  private async disconnectMcp(serverId: string): Promise<void> {
+    await this.mcp?.disconnect(serverId);
+    await stopAllMcpServers([serverId]);
+    this.renderMcpPanel('Disconnected. Every approval for that server was forgotten.');
+  }
+
+  private async removeMcp(server: McpServerConfig): Promise<void> {
+    const choice = await this.host.confirm(
+      `Remove “${server.label}”?`,
+      'This forgets the server configuration and every tool approval for it. It does not uninstall anything or delete files.',
+      [{ id: 'cancel', label: 'Cancel' }, { id: 'remove', label: 'Remove server', style: 'danger' }],
+      'MCP SERVER',
+    );
+    if (choice !== 'remove') return;
+    await this.mcp?.disconnect(server.id);
+    await stopAllMcpServers([server.id]);
+    this.host.saveMcpServers?.((this.host.mcpServers?.() ?? []).filter((item) => item.id !== server.id));
+    this.renderMcpPanel(`Removed “${server.label}”.`);
+  }
+
+  /** Re-list one root's top level so a newly created note appears in the tree immediately. */  /** Re-list one root's top level so a newly created note appears in the tree immediately. */
   private async refreshRoot(root: WorkspaceRootState): Promise<void> {
     if (!this.roots.includes(root)) return;
     const generation = this.folderGeneration;
@@ -1734,7 +1995,20 @@ export class Workbench {
     } catch { /* A refresh failure must not undo a successful write. */ }
   }
 
+  /** Stop every MCP child, forget consent, and say so once. Used by every trust-reducing path. */
+  private async stopMcp(message: string): Promise<void> {
+    if (!this.mcp) return;
+    const ids = this.host.mcpServers?.().map((server) => server.id) ?? [];
+    await this.mcp.disconnectAll();
+    await stopAllMcpServers(ids);
+    this.renderMcpPanel(message);
+  }
+
   private bind(): void {
+    $('#mcp-add').addEventListener('click', () => this.openMcpForm());
+    $('#mcp-cancel').addEventListener('click', () => { $('#mcp-form').hidden = true; $('#mcp-form-status').textContent = ''; });
+    $('#mcp-save').addEventListener('click', () => this.saveMcpForm());
+    $('#mcp-kind').addEventListener('change', () => this.updateMcpFormHints());
     $('#workspace-close').addEventListener('click', () => this.closeFolder());
     $('#workspace-refresh').addEventListener('click', () => { void this.refreshFolder(); });
     $('#workspace-create-submit').addEventListener('click', () => { void this.submitCreate(); });

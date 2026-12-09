@@ -89,11 +89,29 @@ export interface ScoredPassage {
   readonly score: number;
 }
 
+const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/u;
+
+/**
+ * Unicode-aware tokenizer.
+ *
+ * The old ASCII-only `[^a-z0-9_]+` split meant a Tamil, Arabic, Hebrew, Cyrillic or CJK question
+ * produced zero query terms, so retrieval always fell back to "the first chunks of the document" —
+ * the answer could be about anything except what was asked. Scripts written without spaces (CJK,
+ * Thai) also need character n-grams, because a whole sentence is a single "word".
+ */
 function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
-    .split(/[^a-z0-9_]+/u)
-    .filter((t) => t.length >= 2);
+  const out: string[] = [];
+  for (const raw of text.toLowerCase().split(/[^\p{L}\p{N}\p{M}_]+/u)) {
+    if (!raw) continue;
+    if (CJK.test(raw)) {
+      const chars = Array.from(raw);
+      for (const ch of chars) out.push(ch);
+      for (let i = 0; i + 1 < chars.length; i += 1) out.push(chars[i] + chars[i + 1]);
+      continue;
+    }
+    if (raw.length >= 2) out.push(raw);
+  }
+  return out;
 }
 
 /**
@@ -240,38 +258,46 @@ export function parseAndVerifyCitations(
   const citations: VerifiedCitation[] = [];
   const seen = new Set<string>();
 
-  const pattern = /\[(chunk-\d+)(?::L(\d+)-L(\d+))?\]/gu;
+  // Models spell citations in a few different ways — `[chunk-1]`, `[Chunk 1]`, `[chunk-1, chunk-2]`,
+  // `[chunk-1:L10-L20]`, `[chunk-1 L10-20]` — and a marker the verifier does not recognise shows up
+  // to the reader as an unsupported claim. Accept the variants, verify each id against the chunks
+  // that were actually sent.
+  const pattern = /\[\s*((?:chunk[-_ ]?\d+)(?:\s*[,;]\s*chunk[-_ ]?\d+)*)(?:(?::|\s)\s*L?(\d+)\s*[-–]\s*L?(\d+))?\s*\]/giu;
   for (const match of answer.matchAll(pattern)) {
-    const chunkId = match[1];
     const reqStart = match[2] ? Number(match[2]) : null;
     const reqEnd = match[3] ? Number(match[3]) : null;
-    const key = `${chunkId}:${reqStart ?? ''}:${reqEnd ?? ''}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    for (const idToken of match[1].split(/[,;]/u)) {
+      const chunkId = `chunk-${Number(idToken.replace(/[^\d]/gu, ''))}`;
+      if (chunkId === 'chunk-NaN') continue;
+      const key = `${chunkId}:${reqStart ?? ''}:${reqEnd ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
 
-    const chunk = byId.get(chunkId);
-    const rangeValid =
-      chunk !== undefined &&
-      (reqStart === null || (reqStart >= chunk.lineStart && reqEnd !== null && reqEnd <= chunk.lineEnd && reqStart <= reqEnd));
+      const chunk = byId.get(chunkId);
+      const rangeValid =
+        chunk !== undefined &&
+        (reqStart === null ||
+          (reqEnd !== null && reqStart >= chunk.lineStart && reqEnd <= chunk.lineEnd && reqStart <= reqEnd));
 
-    if (chunk && rangeValid) {
-      citations.push({
-        chunkId,
-        verified: true,
-        lineStart: reqStart ?? chunk.lineStart,
-        lineEnd: reqEnd ?? chunk.lineEnd,
-        sha256: chunk.sha256,
-        status: 'verified',
-      });
-    } else {
-      citations.push({
-        chunkId,
-        verified: false,
-        lineStart: null,
-        lineEnd: null,
-        sha256: null,
-        status: 'citation unavailable',
-      });
+      if (chunk && rangeValid) {
+        citations.push({
+          chunkId,
+          verified: true,
+          lineStart: reqStart ?? chunk.lineStart,
+          lineEnd: reqEnd ?? chunk.lineEnd,
+          sha256: chunk.sha256,
+          status: 'verified',
+        });
+      } else {
+        citations.push({
+          chunkId,
+          verified: false,
+          lineStart: null,
+          lineEnd: null,
+          sha256: null,
+          status: 'citation unavailable',
+        });
+      }
     }
   }
 

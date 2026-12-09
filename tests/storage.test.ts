@@ -406,3 +406,29 @@ describe('locale and keybinding persistence', () => {
     expect(loaded.find((k) => k.commandId === 'settings.open')?.chord).toBe('Ctrl+,');
   });
 });
+
+describe('MCP server configuration persists safely', () => {
+  it('round-trips valid servers and drops hostile ones', async () => {
+    const { loadSettings, saveSettings, SETTINGS_KEY, defaults } = await import('../src/storage');
+    const store = new Map<string, string>();
+    (globalThis as unknown as { localStorage: Storage }).localStorage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => void store.set(key, String(value)),
+      removeItem: (key: string) => void store.delete(key),
+      clear: () => store.clear(),
+      key: () => null,
+      length: 0,
+    } as Storage;
+    saveSettings({ ...defaults, mcpServers: [
+      { id: 'notes', label: 'Notes', kind: 'stdio', target: 'C:\\tools\\notes.exe', args: ['--serve'], envKeys: ['PATH'], enabled: true },
+    ] });
+    expect(loadSettings().settings.mcpServers).toEqual([
+      { id: 'notes', label: 'Notes', kind: 'stdio', target: 'C:\\tools\\notes.exe', args: ['--serve'], envKeys: ['PATH'], enabled: true },
+    ]);
+    // A hand-edited settings blob cannot smuggle an unknown id or a missing target.
+    store.set(SETTINGS_KEY, JSON.stringify({ mcpServers: [{ id: '../../etc', target: '/x' }, { id: 'ok', target: '/bin/x', kind: 'http' }] }));
+    expect(loadSettings().settings.mcpServers).toEqual([{ id: 'ok', label: 'ok', kind: 'http', target: '/bin/x', args: [], envKeys: [], enabled: true }]);
+    // Consent is session state; it is never written.
+    expect(store.get(SETTINGS_KEY)).not.toMatch(/consent/i);
+  });
+});

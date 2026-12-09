@@ -83,3 +83,25 @@ describe('user-configurable keybindings', () => {
     expect(t('ar', 'keybindings.reset')).toBe('Reset all shortcuts to defaults');
   });
 });
+
+describe('direction-aware translation', () => {
+  it('reports the language a string is really written in', async () => {
+    const { resolveMessage } = await import('../src/i18n');
+    expect(resolveMessage('ar', 'command.save')).toMatchObject({ text: 'حفظ', lang: 'ar', dir: 'rtl', translated: true });
+    // No Arabic bundle entry: the reader gets English and the element must be marked LTR.
+    expect(resolveMessage('ar', 'settings.localeCoverage')).toMatchObject({ lang: 'ar', dir: 'rtl' });
+    expect(resolveMessage('ar', 'keybindings.reset')).toMatchObject({
+      text: 'Reset all shortcuts to defaults',
+      lang: 'en',
+      dir: 'ltr',
+      translated: false,
+    });
+  });
+
+  it('explains that translation is partial instead of implying full localization', async () => {
+    for (const locale of ['en', 'ta', 'ar'] as const) {
+      expect(t(locale, 'settings.localeCoverage').length).toBeGreaterThan(20);
+    }
+    expect(t('ta', 'settings.localeCoverage')).not.toBe(t('en', 'settings.localeCoverage'));
+  });
+});

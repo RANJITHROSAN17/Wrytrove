@@ -6,6 +6,7 @@ import { DAILY_FORMATS, DEFAULT_DAILY_TEMPLATE, isSafeRelativePath, type DailyFo
 import { DEFAULT_SPEECH_ENDPOINT, LOCAL_SPEECH_ENDPOINTS, normalizeChunkMs, normalizeSpeechLanguage } from './dictation';
 import { resolveLocale, type LocaleId } from './i18n';
 import { resetKeybindings, sanitizeKeybindings, type KeybindingEntry } from './keybindings';
+import { sanitizeMcpServers, type McpServerConfig } from './mcp';
 
 export interface Settings {
   theme: 'dark' | 'light';
@@ -45,6 +46,11 @@ export interface Settings {
   /** User-configurable keyboard shortcuts (`src/keybindings.ts`). */
   keybindings: KeybindingEntry[];
   /**
+   * MCP servers the user configured (`src/mcp.ts`). Configuration only — connecting still needs a
+   * trusted workspace and per-tool consent, both of which are session state and never persisted.
+   */
+  mcpServers: McpServerConfig[];
+  /**
    * Dictation against a speech server on this computer. `enabled` is session-only consent, like
    * `aiEnabled`: it is never restored from storage, so every launch starts with the microphone off.
    */
@@ -60,6 +66,7 @@ export const defaults: Settings = {
   capturePath: '',
   locale: 'en',
   keybindings: resetKeybindings(),
+  mcpServers: [],
   dictation: { enabled: false, endpoint: DEFAULT_SPEECH_ENDPOINT, chunkMs: 4000, language: 'en' },
 };
 export const SETTINGS_KEY = 'wrytrove.settings.v1';
@@ -134,6 +141,7 @@ export function loadSettings(): LoadedSettings {
         capturePath: typeof saved.capturePath === 'string' && saved.capturePath.length <= 200 ? saved.capturePath : '',
         locale: resolveLocale(saved.locale),
         keybindings: sanitizeKeybindings(saved.keybindings),
+        mcpServers: sanitizeMcpServers((saved as { mcpServers?: unknown }).mcpServers),
         // Consent is never read back from storage; only the server choice is remembered.
         dictation: sanitizeDictation(saved.dictation),
       },

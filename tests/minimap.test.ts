@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildMinimapBars, caretFraction, MAX_MINIMAP_CHARS, minimapAvailable, MINIMAP_BARS, viewportFraction } from '../src/minimap';
+import { buildMinimapBars, caretFraction, viewportMarker, MAX_MINIMAP_CHARS, minimapAvailable, MINIMAP_BARS, viewportFraction } from '../src/minimap';
 
 describe('minimap', () => {
   it('produces a stable number of ordered bars', () => {
@@ -45,5 +45,17 @@ describe('minimap', () => {
     expect(viewportFraction(1_000_000, 40)).toBe(0.02);
     expect(viewportFraction(10, 40)).toBe(1);
     expect(viewportFraction(0, 40)).toBe(1);
+  });
+
+  it('follows the scroll position, not the caret, when drawing the marker', () => {
+    // Top of a 1 000-line document with 40 visible lines.
+    expect(viewportMarker(1_000, 1, 40)).toEqual({ top: 0, height: 0.04 });
+    // Scrolled to the middle: the marker moved even though the caret did not.
+    const middle = viewportMarker(1_000, 500, 539);
+    expect(middle.top).toBeCloseTo(499 / 1000);
+    expect(middle.height).toBeCloseTo(0.04);
+    // Bottom clamps inside the map instead of overflowing it.
+    expect(viewportMarker(1_000, 990, 1_000)).toEqual({ top: 0.989, height: 0.011 > 0.02 ? 0.011 : 0.02 });
+    expect(viewportMarker(5, 1, 5)).toEqual({ top: 0, height: 1 });
   });
 });

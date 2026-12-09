@@ -140,3 +140,83 @@ describe('note rename/move transaction planner and executor', () => {
     expect(getIndexRebuilt()).toBe(0);
   });
 });
+
+describe('note move repairs every link spelling', () => {
+  const files: NoteFileSnapshot[] = [
+    { path: 'notes/alpha.md', content: '# Alpha', sha256: 'h-alpha' },
+    {
+      path: 'notes/index.md',
+      content: [
+        'wiki [[alpha]] and [[alpha#intro|Intro]]',
+        'inline [Alpha](./alpha.md) and [Alpha](alpha.md "title")',
+        'root [Alpha](/notes/alpha.md)',
+        'note link [Alpha](note:alpha)',
+        'ref [Alpha][a]',
+        '',
+        '[a]: alpha.md',
+        'unrelated [other](beta.md) and http://x/alpha.md',
+      ].join('\n'),
+      sha256: 'h-index',
+    },
+  ];
+
+  it('plans wiki, relative, root, note: and reference links but not unrelated or remote ones', () => {
+    const plan = planNoteMove({ oldPath: 'notes/alpha.md', newPath: 'archive/gamma.md', files });
+    const originals = plan.affectedLinks.map((e) => e.originalLink);
+    expect(originals).toContain('[[alpha]]');
+    expect(originals).toContain('[[alpha#intro|Intro]]');
+    expect(originals).toContain('[Alpha](./alpha.md)');
+    expect(originals).toContain('[Alpha](alpha.md "title")');
+    expect(originals).toContain('[Alpha](/notes/alpha.md)');
+    expect(originals).toContain('[Alpha](note:alpha)');
+    expect(plan.affectedLinks.some((e) => e.originalLink.includes('beta.md'))).toBe(false);
+    expect(plan.affectedLinks.some((e) => e.originalLink.includes('http://'))).toBe(false);
+
+    const byOriginal = new Map(plan.affectedLinks.map((e) => [e.originalLink, e.proposedLink]));
+    expect(byOriginal.get('[[alpha]]')).toBe('[[gamma]]');
+    expect(byOriginal.get('[[alpha#intro|Intro]]')).toBe('[[gamma#intro|Intro]]');
+    expect(byOriginal.get('[Alpha](./alpha.md)')).toBe('[Alpha](../archive/gamma.md)');
+    expect(byOriginal.get('[Alpha](alpha.md "title")')).toBe('[Alpha](../archive/gamma.md "title")');
+    expect(byOriginal.get('[Alpha](/notes/alpha.md)')).toBe('[Alpha](/archive/gamma.md)');
+  });
+
+  it('rewrites each reviewed occurrence in place, keeping every other link byte intact', async () => {
+    const { fs, store } = makeMockFs(files);
+    const plan = planNoteMove({ oldPath: 'notes/alpha.md', newPath: 'archive/gamma.md', files });
+    const result = await executeNoteMoveTransaction(plan, fs);
+    expect(result.status).toBe('committed');
+    const text = store.get('notes/index.md')?.content ?? '';
+    expect(text).toContain('wiki [[gamma]] and [[gamma#intro|Intro]]');
+    expect(text).toContain('inline [Alpha](../archive/gamma.md) and [Alpha](../archive/gamma.md "title")');
+    expect(text).toContain('root [Alpha](/archive/gamma.md)');
+    expect(text).toContain('note link [Alpha](note:archive/gamma)');
+    expect(text).toContain('unrelated [other](beta.md) and http://x/alpha.md');
+  });
+
+  it('aborts instead of guessing when a reviewed line changed at commit time', async () => {
+    const { fs, store } = makeMockFs(files);
+    const plan = planNoteMove({ oldPath: 'notes/alpha.md', newPath: 'archive/gamma.md', files });
+    const text = store.get('notes/index.md')!.content;
+    // Same hash but different body: the pre-flight hash gate cannot see this, the offset check must.
+    store.set('notes/index.md', { content: text.replace('wiki [[alpha]]', 'wiki [[alpha ]]'), sha256: 'h-index' });
+    const result = await executeNoteMoveTransaction(plan, fs);
+    expect(result.status).toBe('partial');
+    expect(result.reason).toContain('moved while committing');
+    // The moved copy exists, but no half-repaired text was written over the original.
+    expect(store.get('notes/index.md')?.content).toContain('[[alpha ]]');
+  });
+});
+
+describe('reference definitions are repaired too', () => {
+  it('rewrites a link reference definition target', async () => {
+    const files: NoteFileSnapshot[] = [
+      { path: 'notes/alpha.md', content: '# Alpha', sha256: 'h-alpha' },
+      { path: 'notes/ref.md', content: 'See [Alpha][a] and [Alpha].\n\n[a]: alpha.md\n[alpha]: ./alpha.md\n', sha256: 'h-ref' },
+    ];
+    const { fs, store } = makeMockFs(files);
+    const plan = planNoteMove({ oldPath: 'notes/alpha.md', newPath: 'notes/beta.md', files });
+    const result = await executeNoteMoveTransaction(plan, fs);
+    expect(result.status).toBe('committed');
+    expect(store.get('notes/ref.md')?.content).toBe('See [Alpha][a] and [Alpha].\n\n[a]: beta.md\n[alpha]: ./beta.md\n');
+  });
+});
