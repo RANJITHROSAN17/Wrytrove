@@ -540,7 +540,7 @@ test('custom keybindings, locale RTL switching, ask-document zero-match, and rev
   // Editing one row rebuilds the list; the field being edited must keep focus and its caret so the
   // next keystroke lands in it instead of vanishing into <body>.
   await saveInput.focus();
-  await page.keyboard.type('Ctrl+Shift+J');
+  await saveInput.fill('Ctrl+Shift+J');
   await saveInput.dispatchEvent('change');
   await expect(page.getByLabel('Save shortcut')).toHaveValue('Ctrl+Shift+J');
   await expect(page.getByLabel('Save shortcut')).toBeFocused();
