@@ -1608,6 +1608,8 @@ export class Workbench {
       const involved = [plan.oldPath, plan.newPath, ...new Set(plan.affectedLinks.map((e) => e.sourcePath))]
         .map((relative) => this.absoluteWorkspacePath(selected.root, relative))
         .filter((path): path is string => !!path);
+      // Browser roots have no absolute path; their dirty state is already handled per-file below,
+      // so an empty list simply means "nothing to compare" rather than "everything is clean".
       const dirtyHit = involved.find((p) => dirtyPaths.has(comparablePath(p)));
       if (dirtyHit) {
         this.invalidateMovePlan(`Save or discard unsaved edits in “${dirtyHit}” before moving notes.`);
