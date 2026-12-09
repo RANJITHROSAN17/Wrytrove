@@ -32,8 +32,15 @@ describe('modShortcut', () => {
       .toEqual({ kind: 'format', format: 'italic' });
   });
 
-  it('yields Ctrl+Shift+S to save-as and ignores other shifted chords', () => {
-    expect(modShortcut(chord({ key: 's', shiftKey: true }))).toEqual({ kind: 'action', action: 'save-as' });
+  it('resolves shifted chords whatever case the browser reports', () => {
+    // Shift makes `KeyboardEvent.key` uppercase. Both cases must resolve, because a real keypress
+    // delivers "S" and the old lowercase-only comparison made Ctrl+Shift+S a dead key.
+    for (const key of ['s', 'S']) {
+      expect(resolveEditorShortcut(chord({ key, shiftKey: true })).shortcut)
+        .toEqual({ kind: 'action', action: 'save-as' });
+      expect(resolveEditorShortcut(chord({ key: 'f', shiftKey: true })).shortcut)
+        .toEqual({ kind: 'action', action: 'find-files' });
+    }
     expect(modShortcut(chord({ key: 'b', shiftKey: true }))).toBeNull();
     expect(modShortcut(chord({ key: 'p', shiftKey: true }))).toBeNull();
   });
@@ -90,6 +97,27 @@ describe('resolveEditorShortcut with user keybindings and built-in guards', () =
     const res = resolveEditorShortcut(chord({ key: ',' }), bindings);
     expect(res.shortcut).toEqual({ kind: 'action', action: 'settings' });
     expect(res.conflict).toEqual({ chord: 'Ctrl+,', commands: ['settings.open', 'file.save'] });
+  });
+
+  it('routes every former built-in chord through user bindings so it can be remapped', () => {
+    // The regression this guards: New/Close/Replace/Save As/Quick Open/Go to Line/Split used to be
+    // answered by the resolver's own table *before* bindings were read, so an edited row was a lie.
+    const moved = sanitizeKeybindings([{ commandId: 'tab.close', chord: 'Ctrl+Shift+W' }]);
+    expect(resolveEditorShortcut(chord({ key: 'W', shiftKey: true }), moved).shortcut)
+      .toEqual({ kind: 'action', action: 'close' });
+    const movedNew = sanitizeKeybindings([{ commandId: 'file.new', chord: 'Ctrl+Shift+N' }]);
+    expect(resolveEditorShortcut(chord({ key: 'N', shiftKey: true }), movedNew).shortcut)
+      .toEqual({ kind: 'action', action: 'new' });
+    const movedSplit = sanitizeKeybindings([{ commandId: 'view.split', chord: 'Ctrl+Shift+X' }]);
+    expect(resolveEditorShortcut(chord({ key: 'X', shiftKey: true }), movedSplit).shortcut)
+      .toEqual({ kind: 'action', action: 'toggle-split' });
+  });
+
+  it('keeps the chords that are decided before bindings untouched', () => {
+    // Ctrl+I/K are inline formatting and Ctrl+Shift+F is folder search: still reserved, still fixed.
+    const hijack = sanitizeKeybindings([{ commandId: 'file.save', chord: 'Ctrl+Shift+F' }]);
+    const res = resolveEditorShortcut(chord({ key: 'F', shiftKey: true }), hijack);
+    expect(res.reservedConflict).toBe('Find in folder');
   });
 
   it('keeps built-in navigation chords intact even when customized to collide', () => {

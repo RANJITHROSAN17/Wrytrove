@@ -31,6 +31,11 @@ export interface Settings {
   minimap: boolean;
   /** Native/browser spell-check in the editor. Off by default for code-heavy use. */
   spellcheck: boolean;
+  /**
+   * Save already-saved files automatically after a pause in typing (`src/autosave.ts`). Off by
+   * default: an editor should not start writing to disk because an update made it able to.
+   */
+  autosave: boolean;
   /** Curl quotes, `--` and `...` into typographic characters as you type. */
   smart: boolean;
   /** Distraction-free writing switches (focus, typewriter, zen). */
@@ -60,7 +65,7 @@ export interface Settings {
 export const defaults: Settings = {
   theme: 'dark', wrap: false, recovery: true, recoveryEncryption: false, fontSize: 14, tabSize: 4, aiEnabled: false,
   model: DEFAULT_MODEL, sidebar: true, rememberRecent: false, recentFiles: [],
-  fontFamily: 'editor', maxLineLength: 0, minimap: false, spellcheck: false, smart: false,
+  fontFamily: 'editor', maxLineLength: 0, minimap: false, spellcheck: false, smart: false, autosave: false,
   focus: sanitizeFocus(null), goal: { target: 0, date: '' },
   daily: { format: 'yyyy-mm-dd', template: DEFAULT_DAILY_TEMPLATE, folder: 'Daily' },
   capturePath: '',
@@ -127,6 +132,7 @@ export function loadSettings(): LoadedSettings {
           ? Math.min(200, Math.max(0, Math.trunc(saved.maxLineLength))) : 0,
         minimap: saved.minimap === true,
         spellcheck: saved.spellcheck === true,
+        autosave: saved.autosave === true,
         smart: saved.smart === true,
         focus: sanitizeFocus(saved.focus),
         // The date is stored as written; the UI decides whether it is still "today".

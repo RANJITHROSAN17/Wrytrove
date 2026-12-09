@@ -9,6 +9,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { allLanguages, applyEditorExtensions, applyFocus, clearGhost, createEditorState, findLanguage, hasGhost, languageCompartment, languageLabel, showGhost } from './editor';
 import { inspectNativeFile, LargeFileView } from './large-file-view';
+import { AUTOSAVE_DELAY_MS, autosaveNeedsDestination, shouldAutosave } from './autosave';
 import { currentEditableFileLimit } from './large-file-policy';
 import { MAX_FILE_BYTES, MAX_FILE_MIB, decodeFile, encodeFile, sha256, type LineEnding, type TextEncoding } from './encoding';
 import { getDirection, localeName, resolveLocale, resolveMessage, t, type LocaleId, type LocaleKey } from './i18n';
@@ -17,6 +18,7 @@ import {
   detectKeybindingConflicts,
   detectReservedNavigationConflicts,
   getCommandChord,
+  isBindableChord,
   normalizeChord,
   resetKeybindings,
   sanitizeKeybindings,
@@ -145,6 +147,8 @@ class WrytroveApp {
   private view!: EditorView;
   private languageSerial = 0;
   private recoveryTimer = 0;
+  /** Idle timer for autosave; cleared whenever the buffer changes or the feature is switched off. */
+  private autosaveTimer = 0;
   private recoveryFailed = false;
   private recoveryQuotaExceeded = false;
   private recoveryMetadataSaved = false;
@@ -158,6 +162,8 @@ class WrytroveApp {
   private diskCheckSerial = 0;
   private toastTimer = 0;
   private lastGoalPersisted = '';
+  /** Document already warned about, so the "autosave needs a location" toast fires once per tab. */
+  private autosaveNoticeDoc: string | null = null;
   private aiTimer = 0;
   private aiGeneration = 0;
   private aiController: AbortController | null = null;
@@ -550,6 +556,7 @@ class WrytroveApp {
       this.updateMarkdownPreview();
       this.scheduleTypewriterScroll();
       this.scheduleRecovery();
+      if (this.settings.autosave) this.scheduleAutosave();
       this.scheduleStats();
       this.cancelAi();
       this.renderAiStatus();
@@ -601,6 +608,44 @@ class WrytroveApp {
         };
       }),
     };
+  }
+
+  /**
+   * Debounce an autosave of the active document.
+   *
+   * Only the active tab is considered: a background tab cannot change while the user types, so it
+   * has nothing new to write, and writing tabs the user is not looking at would make an editor feel
+   * unpredictable. `saveDoc` is re-entrancy guarded, and `shouldAutosave` answers every case that
+   * needs a decision first.
+   */
+  private scheduleAutosave(): void {
+    window.clearTimeout(this.autosaveTimer);
+    if (!this.settings.autosave) return;
+    this.autosaveTimer = window.setTimeout(() => { void this.runAutosave(); }, AUTOSAVE_DELAY_MS);
+  }
+
+  private async runAutosave(): Promise<void> {
+    const doc = this.active;
+    if (!doc || !this.settings.autosave) return;
+    const decision = shouldAutosave({
+      refKind: doc.ref?.kind ?? null,
+      dirty: this.dirty(doc),
+      saving: doc.saving,
+      mixedLineEndings: doc.mixedLineEndings,
+      chars: doc.state.doc.length,
+    });
+    if (!decision.save) {
+      // Tell the user once, per document, that autosave is not going to cover this buffer — silence
+      // here is what makes people lose work believing autosave had them covered.
+      if (autosaveNeedsDestination({ refKind: doc.ref?.kind ?? null, dirty: this.dirty(doc), saving: doc.saving, mixedLineEndings: doc.mixedLineEndings, chars: doc.state.doc.length })
+        && this.autosaveNoticeDoc !== doc.id) {
+        this.autosaveNoticeDoc = doc.id;
+        this.toast('Autosave needs a location. Save this page once and it will be saved automatically after that.');
+      }
+      return;
+    }
+    if (await this.saveDoc(doc, false, true)) this.renderAiStatus();
+    else this.toast('Autosave could not write this file. Your changes are still here.');
   }
 
   private scheduleRecovery(): void {
@@ -851,6 +896,9 @@ class WrytroveApp {
     this.renderAll();
     void this.applyLanguage();
     this.scheduleRecovery();
+    // Switching away from a dirty tab is a natural save point: the user has stopped typing in it,
+    // and waiting for the idle timer would leave it dirty behind a tab they can no longer see.
+    if (this.settings.autosave) this.scheduleAutosave();
     this.view.focus();
     void this.checkActiveDisk();
   }
@@ -1013,7 +1061,12 @@ class WrytroveApp {
     $('#save-metadata-warning').hidden = description.length === 0;
   }
 
-  private async saveDoc(doc: Doc, saveAs = false): Promise<boolean> {
+  /**
+   * Save without any UI of its own. Autosave must never open a dialog or take focus, so it only
+   * runs when `shouldAutosave` says the write needs no decision; this flag suppresses the "Saved X"
+   * toast that would otherwise fire every two seconds of typing.
+   */
+  private async saveDoc(doc: Doc, saveAs = false, quiet = false): Promise<boolean> {
     if (doc.saving) { this.toast('This file is already being saved.'); return false; }
     doc.saving = true;
     try {
@@ -1080,9 +1133,11 @@ class WrytroveApp {
       this.renderAll(); if (doc.id === this.activeId) void this.applyLanguage();
       this.scheduleRecovery();
       this.enqueueSavedNote(target.ref, outcome.digest);
-      this.toast(target.ref.kind === 'download'
-        ? 'A copy was downloaded. Browser preview cannot overwrite the original file.'
-        : `Saved ${doc.name}.${storeStayedDirty ? ' It is still marked unsaved because the tab changed during the save.' : ''}`);
+      if (!quiet) {
+        this.toast(target.ref.kind === 'download'
+          ? 'A copy was downloaded. Browser preview cannot overwrite the original file.'
+          : `Saved ${doc.name}.${storeStayedDirty ? ' It is still marked unsaved because the tab changed during the save.' : ''}`);
+      }
       // Clicking the toolbar save button leaves focus on that button, so anything typed, pasted or
       // dictated straight after a save would be dropped. A keyboard save is already here, which
       // makes this a no-op rather than a second code path.
@@ -2421,6 +2476,7 @@ class WrytroveApp {
     $<HTMLSelectElement>('#setting-ruler').value = String(this.settings.maxLineLength);
     $('#setting-spellcheck').setAttribute('aria-checked', String(this.settings.spellcheck));
     $('#setting-minimap').setAttribute('aria-checked', String(this.settings.minimap));
+    $('#setting-autosave').setAttribute('aria-checked', String(this.settings.autosave));
     $('#setting-smart').setAttribute('aria-checked', String(this.settings.smart ?? false));
     $('#setting-focus').setAttribute('aria-checked', String(this.settings.focus.focus));
     $('#setting-typewriter').setAttribute('aria-checked', String(this.settings.focus.typewriter));
@@ -2480,12 +2536,21 @@ class WrytroveApp {
 
     // Update shortcut <kbd> labels on customizable menu items and Save toolbar tooltip without
     // overriding default English button aria-labels used by Playwright & screen-reader locators.
+    // Every customizable command that appears in a menu keeps its <kbd> label in sync. Actions with
+    // no menu row simply match nothing, so the list can stay exhaustive.
     const menuBindings: [string, CommandId][] = [
       ['settings', 'settings.open'],
       ['command-palette', 'commandPalette.open'],
       ['save', 'file.save'],
+      ['save-as', 'file.saveAs'],
       ['open', 'file.open'],
+      ['new', 'file.new'],
+      ['close', 'tab.close'],
       ['find', 'search.find'],
+      ['replace', 'search.replace'],
+      ['quick-open', 'workspace.quickOpen'],
+      ['goto-line', 'editor.gotoLine'],
+      ['toggle-split', 'view.split'],
       ['ai-ask', 'ai.askDocument'],
     ];
     for (const [action, commandId] of menuBindings) {
@@ -2526,11 +2591,15 @@ class WrytroveApp {
       input.autocomplete = 'off';
       input.addEventListener('change', () => {
         const normalized = normalizeChord(input.value);
-        if (!normalized) {
+        // Reject a chord that could never fire instead of storing one: this app only resolves
+        // Ctrl-based chords, so a bare letter or an Alt chord would look bound and do nothing.
+        if (!normalized || !isBindableChord(normalized)) {
           input.value = entry.chord;
-          status.textContent = 'Enter a shortcut chord such as Ctrl+K or Ctrl+Shift+L.';
+          status.textContent = 'Enter a shortcut chord that starts with Ctrl, such as Ctrl+K or Ctrl+Shift+L.';
+          status.classList.add('error');
           return;
         }
+        status.classList.remove('error');
         const next = entries.map((item) => item.commandId === entry.commandId
           ? { ...item, chord: normalized }
           : item);
@@ -4152,6 +4221,15 @@ class WrytroveApp {
     $('#setting-smart').addEventListener('click', () => { this.settings.smart = !this.settings.smart; this.persistSettings(); });
     $('#setting-spellcheck').addEventListener('click', () => { this.settings.spellcheck = !this.settings.spellcheck; this.persistSettings(); this.toast(`Spell-check ${this.settings.spellcheck ? 'on' : 'off'}.`); });
     $('#setting-minimap').addEventListener('click', () => { this.settings.minimap = !this.settings.minimap; this.persistSettings(); this.drawMinimap(); });
+    $('#setting-autosave').addEventListener('click', () => {
+      this.settings.autosave = !this.settings.autosave;
+      this.persistSettings();
+      if (!this.settings.autosave) window.clearTimeout(this.autosaveTimer);
+      else this.scheduleAutosave();
+      this.toast(this.settings.autosave
+        ? 'Autosave on. Files with a location are saved two seconds after you stop typing.'
+        : 'Autosave off. Use Ctrl+S when you want to write to disk.');
+    });
     $('#setting-font-family').addEventListener('change', (event) => { this.settings.fontFamily = (event.target as HTMLSelectElement).value as Settings['fontFamily']; this.persistSettings(); });
     $('#setting-ruler').addEventListener('change', (event) => { this.settings.maxLineLength = Number((event.target as HTMLSelectElement).value); this.persistSettings(); });
     $('#setting-daily-folder').addEventListener('change', (event) => {
@@ -4405,9 +4483,6 @@ class WrytroveApp {
     }
     if (event.key === 'F3' && this.findOpen) { event.preventDefault(); event.shiftKey ? findPrevious(this.view) : findNext(this.view); return; }
     if (event.altKey && !mod && key === 'z') { event.preventDefault(); this.toggleWrap(); return; }
-    if (mod && !event.shiftKey && !event.altKey && (event.key === '\\' || event.code === 'Backslash')) {
-      event.preventDefault(); event.stopPropagation(); this.toggleSplit(); return;
-    }
     if (!mod || event.altKey) return;
     const resolution = resolveEditorShortcut(
       {

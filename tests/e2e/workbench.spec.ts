@@ -532,11 +532,34 @@ test('custom keybindings, locale RTL switching, ask-document zero-match, and rev
   await saveInput.fill('Ctrl+Shift+P');
   await saveInput.dispatchEvent('change');
   await expect(page.locator('#setting-keybindings-status')).toContainText('Ctrl+Shift+P');
+  // A chord this app can never resolve is refused at the input instead of being stored inert.
+  await saveInput.fill('F5');
+  await saveInput.dispatchEvent('change');
+  await expect(page.locator('#setting-keybindings-status')).toContainText('starts with Ctrl');
+  await expect(page.getByLabel('Save shortcut')).toHaveValue('Ctrl+Shift+P');
   await page.locator('#setting-keybindings-reset').click();
   await expect(page.getByLabel('Save shortcut')).toHaveValue('Ctrl+S');
+  // Formerly built-in chords now have editable rows of their own.
+  await expect(page.getByLabel('Close Tab shortcut')).toHaveValue('Ctrl+W');
+  await expect(page.getByLabel('Quick Open shortcut')).toHaveValue('Ctrl+P');
   await page.locator('#setting-locale').selectOption('en');
   await expect(page.locator('html')).toHaveAttribute('lang', 'en');
   await expect(page.locator('html')).toHaveAttribute('dir', 'ltr');
+  await page.getByRole('button', { name: 'Close settings' }).click();
+
+  // 1b. Autosave writes a file that already has a location, and says so when it cannot.
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+,');
+  await page.getByRole('switch', { name: 'Autosave' }).click();
+  await expect(page.getByRole('switch', { name: 'Autosave' })).toHaveAttribute('aria-checked', 'true');
+  await page.getByRole('button', { name: 'Close settings' }).click();
+  await page.keyboard.press('Control+n');
+  await page.keyboard.insertText('never saved anywhere');
+  // An unsaved page has no destination, so autosave must explain itself rather than invent one.
+  await expect(page.locator('#toast')).toContainText('Autosave needs a location', { timeout: 6000 });
+  await page.keyboard.press('Control+,');
+  await page.getByRole('switch', { name: 'Autosave' }).click();
+  await expect(page.getByRole('switch', { name: 'Autosave' })).toHaveAttribute('aria-checked', 'false');
   await page.getByRole('button', { name: 'Close settings' }).click();
 
   // 2. Ask this document handles zero-match query locally without network requests

@@ -117,26 +117,46 @@ specs did not run), no Rust toolchain, no Windows machine, and no live Ollama/Ar
     keeps its own LTR override. Recorded here because a wrong "fix" is worth as much as a right one:
     the earlier per-string marking was the fix, and the root flip was never the defect.
 
+### Follow-up pass: the open list, closed where it could be
+
+25. **Two advertised chords never fired.** `Ctrl+Shift+F` (find in folder) and `Ctrl+Shift+S` (save
+    as) were matched against a lower-case key, but `KeyboardEvent.key` is `"F"`/`"S"` while Shift is
+    held. Both menu hints were therefore decorative. The resolver now compares case-insensitively,
+    and a test drives the real shifted key names.
+26. **Keybindings went from 6 commands to 13.** New, Close Tab, Replace, Save As, Quick Open, Go to
+    Line and Split View were hard-coded in the keydown resolver *before* user bindings were read, so
+    an editable row for them would have been a lie — which is why widening the table was reverted
+    earlier. They are now ordinary `DEFAULT_KEYBINDINGS` rows, and `RESERVED_NAVIGATION_CHORDS`
+    shrank to the four chords that genuinely have a buffer-dependent meaning (`Ctrl+B`/`I`/`K`,
+    folder search) plus tab cycling. Chords the resolver could never fire (bare keys, Alt chords)
+    are now refused at the input with an explanation instead of being stored inert.
+27. **Autosave exists, and is opt-in.** A new `src/autosave.ts` holds the policy — debounce 2 s, only
+    the active document, and only when the file already has a destination, is not mid-save, is not a
+    browser download, does not need the mixed-line-ending question answered, and is under 512K
+    characters. Anything else keeps the manual behaviour, and an unsaved page says once that
+    autosave needs a location rather than silently failing to protect it. Off by default: an editor
+    should not begin writing to disk because an update made it able to.
+
 ## What is still open (and why)
 
-- **Rust is uncompiled.** `mcp_stdio.rs`, the five `mcp_*` commands, the capability entries and the
-  `build.rs` manifest are written with unit tests, but nothing here could build them. Run
-  `cargo test` on Windows and Linux before release; the stdio path in particular must be exercised
-  against a real MCP server.
+- **Rust is compiled by CI, not here.** This environment has no cargo, so `src-tauri` cannot be
+  built locally. The repository's workflows do build it: "Rust file-safety tests" runs
+  `cargo test --lib --locked` on Linux and the Windows job compiles the application. That is real
+  evidence, but it is still not a local `cargo test`, and the stdio MCP path has not been exercised
+  against a real MCP server — only against the fake transports in `tests/mcp.test.ts`.
 - **HTTP MCP servers outside the capability allow-list are blocked** by design. Granting arbitrary
   hosts would delete the only static guarantee that Wrytrove talks to known endpoints.
-- **Keybindings remain a six-command surface.** Extending it (Save As, Replace, New, Close, Split,
-  Quick Open, Go to Line all have documented chords but no editable row) was attempted and reverted:
-  the built-in resolver short-circuits those chords *before* user bindings are consulted, so an
-  editable row would have been a lie that also broke `Ctrl+W`'s own default. Doing it properly means
-  moving the built-in table into the configurable set and re-deriving the reserved-navigation list —
-  a keyboard-model change that deserves its own tested change.
+- **Formatting chords stay fixed on purpose.** `Ctrl+B`/`I`/`K` mean inline formatting and are
+  decided per buffer before bindings; they have no editable row and are reported as reserved if a
+  custom binding collides with them.
 - **Translation is still partial by design.** Menus, the command palette, the command table, the
   move-plan and MCP panels are English only; the locale switch covers a handful of labels. Full
   translation is a content project, not a code fix.
 - **No accessibility, contrast, screen-reader or Windows-scaling pass** was performed here; the
   repository's own docs already list those as release blockers.
-- **Autosave is still not automatic**: recovery drafts exist, but a save still requires an explicit
-  action.
+- **Autosave is opt-in and active-tab only.** Background tabs are not written while they are in the
+  background; they are saved when you switch to them or when you leave the tab. Debouncing to a
+  different idle time, or saving every dirty tab on a single timer, is a product decision, not a
+  defect.
 - **No live model, no live MCP server, no e2e run** in this environment. Every AI and MCP claim above
   is a unit-level claim about Wrytrove's own code, not about a provider's behaviour.

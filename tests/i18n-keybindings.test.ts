@@ -5,6 +5,7 @@ import {
   detectKeybindingConflicts,
   detectReservedNavigationConflicts,
   getCommandChord,
+  isBindableChord,
   normalizeChord,
   resetKeybindings,
   sanitizeKeybindings,
@@ -74,13 +75,44 @@ describe('user-configurable keybindings', () => {
     expect(getCommandChord('ai.askDocument', sanitized)).toBe('Ctrl+Shift+A');
   });
 
-  it('flags collisions against reserved built-in navigation chords and exposes localized Arabic strings', () => {
-    const bindings = sanitizeKeybindings([{ commandId: 'file.save', chord: 'Ctrl+W' }]);
+  it('flags collisions against the chords that are still fixed, and exposes localized Arabic strings', () => {
+    // Ctrl+B stays reserved: it means bold inside a Markdown selection and toggle-sidebar elsewhere,
+    // so it is decided before user bindings are consulted.
+    const bindings = sanitizeKeybindings([{ commandId: 'file.save', chord: 'Ctrl+B' }]);
     const reserved = detectReservedNavigationConflicts(bindings);
-    expect(reserved).toEqual([{ chord: 'Ctrl+W', commandId: 'file.save', reservedFor: 'Close tab' }]);
+    expect(reserved).toEqual([{ chord: 'Ctrl+B', commandId: 'file.save', reservedFor: 'Toggle sidebar / Bold' }]);
     expect(t('ar', 'command.settings')).toBe('فتح الإعدادات');
     expect(t('ar', 'command.save')).toBe('حفظ');
     expect(t('ar', 'keybindings.reset')).toBe('Reset all shortcuts to defaults');
+  });
+
+  it('lets a command take over a chord that used to be built in, and reports it as a conflict', () => {
+    // Ctrl+W is Close Tab's own default now, so rebinding Save to it is a binding conflict that the
+    // user can see and undo — not a silently ignored row, which is what it used to be.
+    const bindings = sanitizeKeybindings([{ commandId: 'file.save', chord: 'Ctrl+W' }]);
+    expect(detectReservedNavigationConflicts(bindings)).toEqual([]);
+    expect(detectKeybindingConflicts(bindings)).toEqual([
+      { chord: 'Ctrl+W', commands: ['file.save', 'tab.close'] },
+    ]);
+  });
+
+  it('covers the documented commands instead of a six-row subset', () => {
+    for (const id of ['file.saveAs', 'file.new', 'tab.close', 'search.replace', 'workspace.quickOpen', 'editor.gotoLine', 'view.split'] as const) {
+      expect(DEFAULT_KEYBINDINGS.find((b) => b.commandId === id)).toBeTruthy();
+    }
+    // Distinct defaults: a table that shipped two equal chords would silently shadow one of them.
+    const chords = DEFAULT_KEYBINDINGS.map((b) => b.chord);
+    expect(new Set(chords).size).toBe(chords.length);
+    expect(chords.every((chord) => isBindableChord(chord))).toBe(true);
+  });
+
+  it('rejects chords the resolver could never fire', () => {
+    expect(isBindableChord('Ctrl+K')).toBe(true);
+    expect(isBindableChord('ctrl + shift + L')).toBe(true);
+    expect(isBindableChord('K')).toBe(false);
+    expect(isBindableChord('Alt+K')).toBe(false);
+    expect(isBindableChord('Ctrl+Alt+K')).toBe(false);
+    expect(isBindableChord('Ctrl+Shift+Ctrl+K')).toBe(false);
   });
 });
 
