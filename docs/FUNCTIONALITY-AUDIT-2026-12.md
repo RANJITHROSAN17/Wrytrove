@@ -137,6 +137,15 @@ specs did not run), no Rust toolchain, no Windows machine, and no live Ollama/Ar
     autosave needs a location rather than silently failing to protect it. Off by default: an editor
     should not begin writing to disk because an update made it able to.
 
+### Attempted and deliberately abandoned
+
+28. **Manual chunk splitting made startup worse, so it was reverted.** The build warns that the entry
+    chunk exceeds 500 KB. Grouping `@codemirror`/`@lezer` with a package rule folded the ~120
+    per-language grammar chunks — which are otherwise fetched one at a time, only for the language
+    actually open — into the startup bundle: 8 files and a 1.0 MB eager chunk instead of 120 files
+    with everything lazy. The warning is a size heuristic, not a defect; the real fix is making the
+    heavy dependency set optional, which is a release-level change, not a config line.
+
 ## What is still open (and why)
 
 - **Rust is compiled by CI, not here.** This environment has no cargo, so `src-tauri` cannot be
