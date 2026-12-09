@@ -118,11 +118,17 @@ pub fn check_request(approved: &[String], origin: &str, path: &str, body: &str) 
 
 /// The HTTP client. One instance for the app: reqwest pools connections, and building a client per
 /// request would pay for the TLS roots on every tool call.
-fn client() -> Result<&'static reqwest::blocking::Client, String> {
-    static CLIENT: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> = std::sync::OnceLock::new();
+///
+/// Deliberately the *async* client. The `blocking` client needs reqwest's `blocking` feature, which
+/// pulls `futures-channel` and `futures-util` into the dependency graph — crates this lockfile does
+/// not carry for reqwest, so `--locked` would refuse to build. Every caller is already an async
+/// command, so awaiting the future costs nothing and the feature set stays exactly what
+/// tauri-plugin-http already enables.
+fn client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::blocking::Client::builder()
+            reqwest::Client::builder()
                 .timeout(Duration::from_secs(TIMEOUT_SECONDS))
                 // A redirect is an origin change the user did not approve.
                 .redirect(reqwest::redirect::Policy::none())
@@ -137,7 +143,7 @@ fn client() -> Result<&'static reqwest::blocking::Client, String> {
 ///
 /// The response is text, not a parsed value: the protocol rules live in `src/mcp.ts` and parsing it
 /// here would mean two implementations of the same framing rules.
-pub fn post_blocking(approved: &[String], origin: &str, path: &str, frame: &str) -> Result<String, String> {
+pub async fn post(approved: &[String], origin: &str, path: &str, frame: &str) -> Result<String, String> {
     check_request(approved, origin, path, frame)?;
     let url = format!("{origin}{path}");
     let response = client()?
@@ -146,6 +152,7 @@ pub fn post_blocking(approved: &[String], origin: &str, path: &str, frame: &str)
         .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
         .body(frame.to_string())
         .send()
+        .await
         .map_err(|error| {
             if error.is_timeout() {
                 format!("The MCP server at {origin} did not answer within {TIMEOUT_SECONDS} seconds.")
@@ -161,6 +168,7 @@ pub fn post_blocking(approved: &[String], origin: &str, path: &str, frame: &str)
     }
     let body = response
         .text()
+        .await
         .map_err(|error| format!("Could not read the MCP response: {error}"))?;
     if body.len() > MAX_RESPONSE_BYTES {
         // Truncation would hand the protocol a half-frame and it would report a parse error that

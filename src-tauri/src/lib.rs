@@ -182,12 +182,11 @@ async fn mcp_http_forget(app: tauri::AppHandle, origin: String) -> Result<Vec<St
 #[tauri::command]
 async fn mcp_http_request(app: tauri::AppHandle, origin: String, path: String, frame: String) -> Result<String, String> {
     let dir = data_dir(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let approved = mcp_http::load_approved(&dir)?;
-        mcp_http::post_blocking(&approved, &origin, &path, &frame)
-    })
-    .await
-    .map_err(|err| format!("MCP task failed: {err}"))?
+    // The approval list is a small blocking read; the request itself is awaited, not blocked on.
+    let approved = tauri::async_runtime::spawn_blocking(move || mcp_http::load_approved(&dir))
+        .await
+        .map_err(|err| format!("MCP task failed: {err}"))??;
+    mcp_http::post(&approved, &origin, &path, &frame).await
 }
 
 #[tauri::command]

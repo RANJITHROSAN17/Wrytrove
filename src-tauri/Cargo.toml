@@ -27,7 +27,7 @@ tauri-plugin-http = { version = "2.9", features = ["unsafe-headers"] }
 # tauri-plugin-http already enables — rustls roots, http2, charset, system proxy — because a
 # superset would add crates to Cargo.lock that must be resolved by cargo before this can build.
 # `reqwest` is already in the tree at this exact version; this only makes it nameable.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "charset", "system-proxy"] }
 tauri-plugin-opener = "2"
 tauri-plugin-persisted-scope = "2"
 tauri-plugin-single-instance = "2"
