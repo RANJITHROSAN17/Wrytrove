@@ -15,6 +15,22 @@
 - Upgrade **Find across tabs & folders** (`src/workspace.ts`, `src/workspace-replace.ts`): add **Open tabs**, **Saved files**, and **All** scopes, JavaScript regex matching, extension/filename filters, and a **Preview replace…** diff review across undoable open tabs and hash-checked saved workspace files.
 - Improve **Tab management & file compare** (`src/tab-ops.ts`): add middle-click tab close, drag-and-drop tab reordering, keyboard/right-click tab context menu (**Close**, **Close others**, **Close to the right**, **Move tab left/right**, **Copy file path**, **Compare with…**), and inline line-diff **Compare tabs or saved version…** (`src/main.ts`).
 
+### Keyboard, autosave & correctness fixes
+
+- Fix **`Ctrl+Shift+F` and `Ctrl+Shift+S` doing nothing**: shifted chords were compared against a
+  lower-case key, but `KeyboardEvent.key` is upper-case while Shift is held, so both menu hints were
+  decorative (`src/shortcuts.ts`).
+- Widen **custom shortcuts** from 6 to 13 commands — New, Close Tab, Replace, Save As, Quick Open,
+  Go to Line and Split View are now editable rows instead of hard-coded chords that ignored user
+  bindings (`src/keybindings.ts`, `src/shortcuts.ts`). Chords the resolver could never fire (bare
+  keys, Alt chords) are rejected at the input with an explanation.
+- Add opt-in **Autosave** (`src/autosave.ts`): a file that already has a location is written two
+  seconds after typing stops. Unsaved pages, downloads, mixed line endings and buffers over 512K
+  characters keep the manual behaviour, and an unsaved page says so once instead of failing quietly.
+- Give the MCP client an honest identity: `clientInfo.version` now comes from `__APP_VERSION__`
+  instead of a stale literal, and the handshake negotiates the protocol version (accepting the older
+  versions this build speaks) rather than asserting its own and hoping (`src/mcp.ts`).
+
 ### Security, architecture & trust hardening
 
 - Add **Workspace trust** per folder root (`src/workbench.ts`, `src/tool-broker.ts`, sidebar badge & command palette) so newly opened roots start untrusted and external tool execution stays gated until explicitly trusted.
