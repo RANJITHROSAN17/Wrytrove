@@ -31,13 +31,20 @@
   instead of a stale literal, and the handshake negotiates the protocol version (accepting the older
   versions this build speaks) rather than asserting its own and hoping (`src/mcp.ts`).
 
-### HTTP MCP allow-list (design + decision logic)
+### HTTP MCP servers: a runtime allow-list
 
-- Add `src/mcp-http.ts`: origin normalisation, exact whole-origin matching, scheme/credential
-  refusal and a bounded approval list for HTTP MCP servers, with 15 tests. Document the design,
-  threat model and the remaining native work in `docs/MCP-HTTP-ALLOWLIST-DESIGN.md`.
-- Give the HTTP MCP transport a real error: a server whose address is not approved now reports which
-  address is missing instead of failing inside the plugin with `failed to fetch`.
+- Add **Approved web addresses** (Settings → AI tools (MCP)) so an HTTP MCP server can be connected at
+  all: previously every permitted endpoint was a model, speech or search host, so the HTTP transport
+  could not reach any server and always ended in `failed to fetch` (`src/mcp-http.ts`,
+  `src-tauri/src/mcp_http.rs`, `src/mcp-http-transport.ts`, `src/workbench.ts`).
+- Requests now leave from Rust and return over IPC. The webview cannot reach an arbitrary endpoint —
+  the plugin capability scope and the CSP `connect-src` directive are both static — so the native
+  command takes an **origin and a path**, never a URL, and re-checks the approval list before sending.
+  Redirects are refused, bodies are bounded, and an unapproved address reports which address is
+  missing and where to add it.
+- The trade is documented in `docs/MCP-HTTP-ALLOWLIST-DESIGN.md`: a containment guarantee becomes a
+  consent guarantee, which is why the list is visible, shows whether an address reaches this computer
+  or the internet, and is removable in one click.
 
 ### Security, architecture & trust hardening
 

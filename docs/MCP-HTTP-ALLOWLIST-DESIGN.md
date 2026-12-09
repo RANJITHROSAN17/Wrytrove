@@ -1,8 +1,9 @@
 # HTTP MCP servers: a runtime allow-list — design
 
-Status: **design only**. The pure decision logic is implemented and tested
-(`src/mcp-http.ts`, `tests/mcp-http.test.ts`). The native command and the settings UI are **not**
-implemented here, and this document is explicit about why and what it would take.
+Status: **implemented**. Decision logic (`src/mcp-http.ts`), native command
+(`src-tauri/src/mcp_http.rs`), the IPC adapter (`src/mcp-http-transport.ts`) and the settings UI are
+all in place. The sections below that say "not implemented" are kept as the record of how the design
+got here; what actually shipped is described under "What shipped" at the end.
 
 ## The problem, stated honestly
 
@@ -157,3 +158,53 @@ handling, caps and duplicate collapsing. What is still needed:
 | Separate allow-list from server config | Approve implicitly when a server is added | Config and consent should be separable: removing a server should not silently leave network access behind |
 | `localhost` ≠ `127.0.0.1` | Normalise both to one identity | It is a guess about the resolver; the UI can offer both and the user decides |
 | Design doc + pure logic now, Rust later | Ship the whole feature | The lockfile cannot be changed safely without cargo, and an unverified HTTP command in a security boundary is the worst place to guess |
+
+## What shipped
+
+The three-part sequence in this document was followed in order, and each step was verified by the
+Windows CI job rather than by inspection:
+
+1. **The lockfile.** `reqwest` was added to `src-tauri/Cargo.toml` with the *same* feature set
+   `tauri-plugin-http` already enables (`rustls-tls-webpki-roots`, `http2`, `charset`,
+   `system-proxy`) so no new crates entered the graph. Two details only cargo could have told us:
+   - the first attempt did not build, because `--locked` was passed and the resolver wanted the
+     dependency disambiguated — two `reqwest` versions (0.12.28 and 0.13.5) are in the tree, so the
+     root package's entry must read `"reqwest 0.12.28"`, not `"reqwest"`;
+   - `reqwest::blocking` would have needed the `blocking` feature, pulling `futures-channel` and
+     `futures-util` in for reqwest. Every command was already `async`, so using the async client
+     avoided that dependency entirely.
+
+   A new CI step (`Cargo.lock is in sync with Cargo.toml`) runs the resolver without `--locked`,
+   fails if it changed the lockfile, and prints the exact diff. That is what produced the
+   disambiguation line instead of another bare "cannot update the lock file".
+
+2. **The command.** `mcp_http_hosts`, `mcp_http_approve`, `mcp_http_forget`, `mcp_http_request` are
+   registered in `lib.rs`, `build.rs`'s manifest and `capabilities/default.json`; the existing
+   three-way wiring test covers all four. `mcp_http_request` takes an **origin and a path**, never a
+   URL, and re-checks the approval list before touching the network. `audit:static` now fails if a
+   `url` parameter ever appears in that module, if the redirect policy stops being `none()`, if a
+   non-POST method appears, or if the approval check is removed.
+
+3. **The UI.** Settings → AI tools (MCP) gained an **Approved web addresses** list: add, remove, and
+   a per-row badge saying whether the address reaches *this computer or local network* or *the
+   internet*. The normalised origin is shown for confirmation before it is stored, so the user
+   approves the address that will actually be allowed rather than the string they typed.
+
+### Tests that shipped with it
+
+| Layer | File | What it pins |
+|---|---|---|
+| Origin rules | `tests/mcp-http.test.ts` (15) | normalisation, default ports, lookalike hosts, credentials, schemes, caps, duplicates |
+| URL split | `tests/mcp-http-transport.test.ts` (5) | origin+path reassembles to the configured address; traversal is refused |
+| Native rules | `src-tauri/src/mcp_http.rs` (`#[cfg(test)]`) | bare origins only, no missing port, whole-origin approval, corrupt approval file is an error |
+| Wiring | `tests/tauri-commands.test.ts` | command registered in all three places |
+| Boundary | `scripts/security-audit.mjs` | no URL input, no redirects, approval check present |
+
+### What is still not proven
+
+The Rust unit tests run in the `cargo test --lib` job, but **no real HTTP MCP server has been
+contacted** — there is none in CI. The request path is covered by its input rules and a compile, not
+by a round trip. Before calling this done for users, run it once against a local MCP server and
+confirm: a non-approved origin is refused with the sentence from `describeMcpRequestProblem`, an
+approved one connects, removing the approval refuses the next request, and a server that never
+answers gives the timeout message rather than a hang.

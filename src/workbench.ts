@@ -31,6 +31,12 @@ import { MAX_WORKSPACE_ROOTS, MAX_SEARCH_RESULTS, createWorkspaceEntry, listWork
 import { applyWorkspaceReplacePlan, planWorkspaceReplace, type PlannedFileReplace, type WorkspaceReplacePlan } from './workspace-replace';
 import { McpRegistry, sanitizeMcpServers, type McpServerConfig, type McpServerStatus, type McpTransport } from './mcp';
 import { createMcpTransportFactory, readMcpDiagnostics, stopAllMcpServers } from './mcp-transport';
+import {
+  approveHttpHost,
+  forgetHttpHost,
+  listApprovedHttpHosts,
+} from './mcp-http-transport';
+import { describeMcpRequestProblem, parseMcpOrigin, sanitizeMcpHttpHosts, MCP_HTTP_MAX_HOSTS } from './mcp-http';
 
 import type { WorkbenchCommand } from './services/types';
 
@@ -1808,6 +1814,8 @@ export class Workbench {
     const trustedRoot = roots.find((root) => root.trust === 'trusted');
     if (message) status.textContent = message;
 
+    void this.renderApprovedHosts();
+
     if (!servers.length) {
       const empty = element('li');
       empty.textContent = 'No servers configured. Add one to give the assistant tools such as “search my notes”.';
@@ -1903,6 +1911,119 @@ export class Workbench {
       }
       item.append(actions);
       list.append(item);
+    }
+  }
+
+  /**
+   * The approved-origin list.
+   *
+   * This list is the consent record for HTTP MCP traffic, so it is rendered from the native side
+   * rather than from settings storage: the file the Rust command reads is the same file the app acts
+   * on, and a list that only lived in `localStorage` could disagree with it.
+   */
+  private async renderApprovedHosts(): Promise<void> {
+    const list = $('#mcp-host-list');
+    if (!list) return;
+    // The browser preview has no native command; say so instead of showing an empty list that looks
+    // like "nothing approved" when the truth is "this build cannot approve anything".
+    if (!this.mcpRegistry()) {
+      list.replaceChildren();
+      return;
+    }
+    let stored: string[];
+    try {
+      stored = await listApprovedHttpHosts();
+    } catch (error) {
+      list.replaceChildren();
+      const failed = element('li');
+      failed.textContent = `Could not read the approved addresses: ${this.error(error)}`;
+      list.append(failed);
+      return;
+    }
+    const { hosts, rejected } = sanitizeMcpHttpHosts(stored);
+    list.replaceChildren();
+    if (!hosts.length) {
+      const empty = element('li');
+      empty.textContent = 'No web addresses approved. HTTP MCP servers cannot be contacted until one is added.';
+      list.append(empty);
+    }
+    for (const host of hosts) {
+      const item = element('li');
+      const head = element('div', 'mcp-server-head');
+      const name = document.createElement('strong');
+      name.textContent = host.label;
+      name.setAttribute('dir', 'ltr');
+      const reach = element('span', 'mcp-state');
+      // What the address actually reaches, not a warning decoration: these are the requests that can
+      // touch an unauthenticated service on this machine or its network.
+      reach.textContent = host.local ? 'this computer or local network' : 'the internet';
+      head.append(name, reach);
+      const address = element('small');
+      address.textContent = host.origin;
+      address.setAttribute('dir', 'ltr');
+      const actions = element('div', 'mcp-form-actions');
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'text-button';
+      remove.textContent = 'Remove';
+      remove.setAttribute('aria-label', `Remove approved address ${host.origin}`);
+      remove.addEventListener('click', () => { void this.removeApprovedHost(host.origin); });
+      actions.append(remove);
+      item.append(head, address, actions);
+      list.append(item);
+    }
+    if (rejected.length) {
+      // A stored entry that no longer parses is reported rather than silently dropped: it was an
+      // approval once, and disappearing without a word is how people stop trusting the list.
+      const notice = element('li');
+      notice.textContent = `${rejected.length} stored address(es) could not be read and are not in effect.`;
+      list.append(notice);
+    }
+    $('#mcp-hosts-intro')?.setAttribute('data-count', `${hosts.length}/${MCP_HTTP_MAX_HOSTS}`);
+  }
+
+  private openApprovedHostForm(): void {
+    if (!this.mcpRegistry()) {
+      $('#mcp-status').textContent = 'Approved addresses are managed in the Windows desktop app.';
+      return;
+    }
+    $<HTMLInputElement>('#mcp-host-target').value = '';
+    $('#mcp-host-status').textContent = '';
+    $('#mcp-host-form').hidden = false;
+    $<HTMLInputElement>('#mcp-host-target').focus();
+  }
+
+  private async saveApprovedHost(): Promise<void> {
+    const field = $<HTMLInputElement>('#mcp-host-target');
+    const status = $('#mcp-host-status');
+    const parsed = parseMcpOrigin(field.value);
+    if (!parsed.ok) {
+      status.textContent = describeMcpRequestProblem(parsed.problem);
+      status.classList.add('error');
+      return;
+    }
+    status.classList.remove('error');
+    // Show the normalised origin so the user confirms the address that will actually be allowed,
+    // not the string they typed (which may have had a path or a different spelling).
+    status.textContent = `Approving ${parsed.facts.origin}${parsed.facts.local ? ' — this reaches this computer or its local network.' : ' — this reaches the internet.'}`;
+    try {
+      await approveHttpHost(parsed.facts.origin);
+      $('#mcp-host-form').hidden = true;
+      await this.renderApprovedHosts();
+      $('#mcp-status').textContent = `Approved ${parsed.facts.origin}.`;
+    } catch (error) {
+      status.textContent = this.error(error);
+      status.classList.add('error');
+    }
+  }
+
+  private async removeApprovedHost(origin: string): Promise<void> {
+    try {
+      await forgetHttpHost(origin);
+      await this.renderApprovedHosts();
+      $('#mcp-status').textContent = `Removed ${origin}. New requests to it will be refused.`;
+    } catch (error) {
+      $('#mcp-status').textContent = this.error(error);
     }
   }
 
@@ -2014,6 +2135,16 @@ export class Workbench {
 
   private bind(): void {
     $('#mcp-add').addEventListener('click', () => this.openMcpForm());
+    $('#mcp-host-add').addEventListener('click', () => this.openApprovedHostForm());
+    $('#mcp-host-cancel').addEventListener('click', () => {
+      $('#mcp-host-form').hidden = true;
+      $('#mcp-host-status').textContent = '';
+    });
+    $('#mcp-host-save').addEventListener('click', () => { void this.saveApprovedHost(); });
+    // Enter in the address field approves, the same as the button: it is a one-field form.
+    $('#mcp-host-target').addEventListener('keydown', (event) => {
+      if ((event as KeyboardEvent).key === 'Enter') { event.preventDefault(); void this.saveApprovedHost(); }
+    });
     $('#mcp-cancel').addEventListener('click', () => { $('#mcp-form').hidden = true; $('#mcp-form-status').textContent = ''; });
     $('#mcp-save').addEventListener('click', () => this.saveMcpForm());
     $('#mcp-kind').addEventListener('change', () => this.updateMcpFormHints());

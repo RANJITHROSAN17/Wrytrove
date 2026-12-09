@@ -206,6 +206,28 @@ specs did not run), no Rust toolchain, no Windows machine, and no live Ollama/Ar
     the same class of edit that broke the Windows build during the advisory work. The ordering in the
     design doc is: cargo-verified lockfile first, then the command, then the UI.
 
+### HTTP MCP allow-list: shipped
+
+42. **The native command now exists, and cargo is what proved it.** `reqwest` was added with the same
+    feature set `tauri-plugin-http` already enables, so no new crates entered the graph. Two facts
+    only CI could supply: the root package's dependency entry must read `"reqwest 0.12.28"` because
+    two `reqwest` versions are in the tree, and `reqwest::blocking` would have pulled
+    `futures-channel`/`futures-util` in — so the commands use the async client, which they were
+    already able to await. A new `Cargo.lock is in sync with Cargo.toml` CI step prints the exact
+    diff cargo wants instead of a bare `--locked` failure; that is how the disambiguation line was
+    found rather than guessed.
+43. **The command cannot be handed a URL.** `mcp_http_request(origin, path, frame)` re-checks the
+    approval list inside Rust and refuses redirects. `audit:static` now fails if a `url` parameter,
+    a non-`none()` redirect policy, a non-POST method, or a missing approval check appears in that
+    module — the invariants that would make the design meaningless if they slipped.
+44. **The UI is a consent record, not a decoration.** Settings → AI tools (MCP) lists approved
+    addresses with what each one reaches (this computer or local network vs the internet), confirms
+    the normalised origin before storing it, and removes in one click. A stored entry that no longer
+    parses is reported rather than silently dropped.
+45. **Still not proven: an actual round trip.** No HTTP MCP server is contacted in CI. The request
+    path has input-rule tests, a compile and a wiring test, but not a live connection. The manual
+    check is written into the design doc.
+
 ### Attempted and deliberately abandoned
 
 28. **Manual chunk splitting made startup worse, so it was reverted.** The build warns that the entry
