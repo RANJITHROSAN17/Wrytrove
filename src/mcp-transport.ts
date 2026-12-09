@@ -12,6 +12,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { fetch as nativeFetch } from '@tauri-apps/plugin-http';
 import { HttpTransport, StdioTransport, type McpServerConfig, type McpSpawner, type McpTransport } from './mcp';
+import { checkMcpRequest, describeMcpRequestProblem, parseMcpOrigin, type McpOrigin } from './mcp-http';
 import { desktop } from './platform';
 
 /**
@@ -58,17 +59,44 @@ export function createNativeSpawner(): McpSpawner {
  * The stdio factory passes only the keys the user listed for this server; `mcp_stdio` filters them
  * against its own allow-list again. Neither side trusts the other.
  */
-export function createMcpTransportFactory(): ((server: McpServerConfig) => McpTransport) | null {
+export function createMcpTransportFactory(approvedOrigins: readonly McpOrigin[] = []): ((server: McpServerConfig) => McpTransport) | null {
   if (!desktop) return null;
   return (server) => {
     if (server.kind === 'http') {
-      return new HttpTransport(server, (url, init) => nativeFetch(url, init));
+      // The desktop build only reaches endpoints compiled into its capability file, so a request to
+      // any other origin fails inside the plugin with "failed to fetch" — true, useless, and it
+      // looked like a bug. Checking the approved list first turns that into a sentence that says
+      // which address is missing and where to add it. It is not the security boundary: the plugin
+      // scope and the CSP `connect-src` are, and both still refuse anything they do not list.
+      return new HttpTransport(server, (url, init) => {
+        const bodyBytes = typeof init.body === 'string' ? new TextEncoder().encode(init.body).length : 0;
+        const check = checkMcpRequest({
+          url,
+          method: String(init.method ?? 'POST'),
+          bodyBytes,
+          approved: approvedOrigins,
+        });
+        if (!check.ok) throw new Error(describeMcpRequestProblem(check.problem));
+        return nativeFetch(url, init);
+      });
     }
     const spawner = createNativeSpawner();
     const env: Record<string, string> = {};
     for (const key of server.envKeys ?? []) env[key] = '';
     return new StdioTransport(spawner, server, env);
   };
+}
+
+/**
+ * The origin a configured HTTP server points at, normalised for display.
+ *
+ * Returns `null` for anything the parser refuses, so the panel can say "that address is not valid"
+ * rather than showing a half-parsed origin that would not be the thing actually contacted.
+ */
+export function describeHttpServerOrigin(server: McpServerConfig): string | null {
+  if (server.kind !== 'http') return null;
+  const parsed = parseMcpOrigin(server.target);
+  return parsed.ok ? parsed.facts.origin : null;
 }
 
 export interface McpDiagnostics {

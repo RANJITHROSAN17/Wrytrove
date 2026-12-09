@@ -31,6 +31,14 @@
   instead of a stale literal, and the handshake negotiates the protocol version (accepting the older
   versions this build speaks) rather than asserting its own and hoping (`src/mcp.ts`).
 
+### HTTP MCP allow-list (design + decision logic)
+
+- Add `src/mcp-http.ts`: origin normalisation, exact whole-origin matching, scheme/credential
+  refusal and a bounded approval list for HTTP MCP servers, with 15 tests. Document the design,
+  threat model and the remaining native work in `docs/MCP-HTTP-ALLOWLIST-DESIGN.md`.
+- Give the HTTP MCP transport a real error: a server whose address is not approved now reports which
+  address is missing instead of failing inside the plugin with `failed to fetch`.
+
 ### Security, architecture & trust hardening
 
 - Add **Workspace trust** per folder root (`src/workbench.ts`, `src/tool-broker.ts`, sidebar badge & command palette) so newly opened roots start untrusted and external tool execution stays gated until explicitly trusted.

@@ -183,6 +183,29 @@ specs did not run), no Rust toolchain, no Windows machine, and no live Ollama/Ar
     script against fixture lockfiles and a synthetic advisory database, including a range syntax it
     does not understand (which fails rather than assuming safety).
 
+### HTTP MCP allow-list: design plus the testable half
+
+38. **The HTTP MCP transport could not reach any server, by construction.** Every permitted endpoint
+    in the capability file is a model, speech or search host; none is an MCP endpoint, so the HTTP
+    transport always ended in `failed to fetch`. The design is now written down in
+    `docs/MCP-HTTP-ALLOWLIST-DESIGN.md`, including the part the first draft missed: **the CSP
+    `connect-src` directive is a second wall**, so widening the plugin scope alone would still fail.
+    Any working design has to reach the network from a native command whose result arrives over IPC.
+39. **`src/mcp-http.ts` now owns the decision, with 15 tests.** Origin normalisation (default ports
+    explicit, so one service cannot be approved twice), exact whole-origin matching (so
+    `notes.example.evil.test` and `notes.example@evil.test` both fail), credential-carrying URLs
+    refused rather than stripped, schemes restricted to http(s), duplicate collapsing and a 16-host
+    cap. Verified the suffix-lookalike assertions are not vacuous: `evil.test\@notes.example` parses
+    to `https://evil.test:443` and does not match.
+40. **The transport gate is honest but not yet the boundary.** `createMcpTransportFactory` now takes
+    the approved origins and refuses anything else *before* the fetch, so the user gets a sentence
+    naming the missing address instead of `failed to fetch`. With the shipped empty list this refuses
+    every HTTP server — which is accurate today. The plugin scope and CSP remain the actual boundary.
+41. **The native command is deliberately not written.** The CI job uses `cargo test --locked`, and a
+    native HTTP client needs a dependency the lockfile does not carry directly; adding it by hand is
+    the same class of edit that broke the Windows build during the advisory work. The ordering in the
+    design doc is: cargo-verified lockfile first, then the command, then the UI.
+
 ### Attempted and deliberately abandoned
 
 28. **Manual chunk splitting made startup worse, so it was reverted.** The build warns that the entry
