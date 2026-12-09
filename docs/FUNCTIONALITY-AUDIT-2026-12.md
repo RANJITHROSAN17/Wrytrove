@@ -137,6 +137,20 @@ specs did not run), no Rust toolchain, no Windows machine, and no live Ollama/Ar
     autosave needs a location rather than silently failing to protect it. Off by default: an editor
     should not begin writing to disk because an update made it able to.
 
+### Follow-up pass, after the first PR merged
+
+29. **Autosave could have opened a modal.** `saveDoc` answers "the file changed on disk" with a
+    three-way dialog. The autosave policy now also refuses a tab that has already been flagged as
+    changed on disk, so a timer can never steal input with a question the reader did not ask for.
+30. **Editing a shortcut dropped focus to `<body>`.** The keybinding list is rebuilt on every save, so
+    the field being edited was destroyed mid-edit and the next keystroke went nowhere. The list now
+    restores focus and the caret to the row being edited; the browser suite asserts it.
+31. **The MCP form promised endpoints that cannot be reached.** The HTTP placeholder suggested
+    `127.0.0.1:9000`, but only the endpoints compiled into the capability file are permitted, so a
+    copy-pasted example fails with a bare "failed to fetch". The hint now says which endpoints are
+    reachable. This is a documentation defect with a security cause: see below.
+32. A duplicated doc comment next to an unrelated method is gone.
+
 ### Attempted and deliberately abandoned
 
 28. **Manual chunk splitting made startup worse, so it was reverted.** The build warns that the entry

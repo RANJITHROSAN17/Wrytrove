@@ -38,6 +38,12 @@ describe('autosave policy', () => {
     expect(shouldAutosave(doc({ mixedLineEndings: true })).reason).toBe('mixed-line-endings');
   });
 
+  it('refuses to answer "the file changed on disk" from a timer', () => {
+    // saveDoc's conflict dialog is a modal; a timer must never open one while the user is typing.
+    expect(shouldAutosave(doc({ diskChanged: true })).reason).toBe('file-changed-on-disk');
+    expect(shouldAutosave(doc({ diskChanged: false })).save).toBe(true);
+  });
+
   it('keeps large files manual', () => {
     expect(shouldAutosave(doc({ chars: AUTOSAVE_MAX_CHARS })).save).toBe(true);
     expect(shouldAutosave(doc({ chars: AUTOSAVE_MAX_CHARS + 1 })).reason).toBe('too-large');

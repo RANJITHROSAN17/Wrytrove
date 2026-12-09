@@ -1909,10 +1909,13 @@ export class Workbench {
   private updateMcpFormHints(): void {
     const kind = $<HTMLSelectElement>('#mcp-kind').value;
     $<HTMLInputElement>('#mcp-target').placeholder = kind === 'http'
-      ? 'http://127.0.0.1:9000/mcp'
+      ? 'http://127.0.0.1:11434/mcp'
       : 'C:\\Tools\\my-mcp-server.exe';
+    // Say what is actually reachable. The desktop build only permits the endpoints compiled into its
+    // capability file, so a placeholder host outside that list would set the user up for a failure
+    // whose message ("failed to fetch") explains nothing.
     $('#mcp-form-status').textContent = kind === 'http'
-      ? 'The URL is contacted directly. Requests carry no cookies or file paths.'
+      ? 'Only the endpoints allowed in the desktop build can be reached, so a server on another host fails to connect here. Requests carry no cookies and no file paths.'
       : 'The program runs with a filtered environment (PATH, LANG and a few system variables) and no shell.';
   }
 
@@ -1987,7 +1990,7 @@ export class Workbench {
     this.renderMcpPanel(`Removed “${server.label}”.`);
   }
 
-  /** Re-list one root's top level so a newly created note appears in the tree immediately. */  /** Re-list one root's top level so a newly created note appears in the tree immediately. */
+  /** Re-list one root's top level so a newly created note appears in the tree immediately. */
   private async refreshRoot(root: WorkspaceRootState): Promise<void> {
     if (!this.roots.includes(root)) return;
     const generation = this.folderGeneration;

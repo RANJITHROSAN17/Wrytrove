@@ -537,6 +537,13 @@ test('custom keybindings, locale RTL switching, ask-document zero-match, and rev
   await saveInput.dispatchEvent('change');
   await expect(page.locator('#setting-keybindings-status')).toContainText('starts with Ctrl');
   await expect(page.getByLabel('Save shortcut')).toHaveValue('Ctrl+Shift+P');
+  // Editing one row rebuilds the list; the field being edited must keep focus and its caret so the
+  // next keystroke lands in it instead of vanishing into <body>.
+  await saveInput.focus();
+  await page.keyboard.type('Ctrl+Shift+J');
+  await saveInput.dispatchEvent('change');
+  await expect(page.getByLabel('Save shortcut')).toHaveValue('Ctrl+Shift+J');
+  await expect(page.getByLabel('Save shortcut')).toBeFocused();
   await page.locator('#setting-keybindings-reset').click();
   await expect(page.getByLabel('Save shortcut')).toHaveValue('Ctrl+S');
   // Formerly built-in chords now have editable rows of their own.
