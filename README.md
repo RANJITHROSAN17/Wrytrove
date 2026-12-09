@@ -90,6 +90,8 @@ Measured large-file streaming & cancellation (`node scripts/benchmark-large-file
 
 Download the **`v0.5.0` Windows x64 `.exe` installer** directly from [**GitHub Releases (`v0.5.0`)**](https://github.com/RANJITHROSAN17/Wrytrove/releases/tag/v0.5.0) (or browse all [**Releases**](https://github.com/RANJITHROSAN17/Wrytrove/releases)).
 
+To try the **current `main`** instead of the last tag, grab the installer artifact from the newest green `Windows x64 preview` run — CI artifacts are retained on a limited window, tagged releases are not. See [how to get the Windows `.exe`](docs/WINDOWS-BUILD-ACCESS.md) for the exact run, artifact name and checksum steps.
+
 > **Signing notice:** Preview builds without a configured publisher certificate are labeled **`unsigned-preview`**. Windows SmartScreen may show an unknown-publisher warning. Every release includes `SHA256SUMS.txt`, CycloneDX/Cargo SBOMs, and GitHub SLSA provenance attestations—see the [release verification and rollback guide](docs/RELEASE-VERIFICATION.md).
 
 ### Test in Your Browser (No Windows Required)
@@ -118,6 +120,7 @@ npm ci
 
 - [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md) — Keyboard shortcuts, workflows, and settings
 - [`docs/RELEASE-VERIFICATION.md`](docs/RELEASE-VERIFICATION.md) — Offline checksum, SBOM, and provenance verification
+- [`docs/WINDOWS-BUILD-ACCESS.md`](docs/WINDOWS-BUILD-ACCESS.md) — Where the current Windows `.exe` build lives and how to verify it
 - [`docs/ACCESSIBILITY-VALIDATION.md`](docs/ACCESSIBILITY-VALIDATION.md) — Keyboard-only, Narrator/NVDA, and 200% scaling matrix
 - [`docs/VAL01-BENCHMARK-PROTOCOL.md`](docs/VAL01-BENCHMARK-PROTOCOL.md) — Competitor & Windows benchmark protocol
 
