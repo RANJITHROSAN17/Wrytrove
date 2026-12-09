@@ -1932,8 +1932,11 @@ export class Workbench {
     const kind = $<HTMLSelectElement>('#mcp-kind').value === 'http' ? 'http' : 'stdio';
     // Reuse the validator that guards stored configuration, so a value that saves is a value that
     // loads. An id is derived once and never changes, so consent cannot be inherited by a new server.
+    // A unique id, generated once. Consent is keyed by it, so two servers must never share one.
+    let sequence = servers.length + 1;
+    while (servers.some((server) => server.id === `mcp${sequence}`)) sequence += 1;
     const candidate = sanitizeMcpServers([{
-      id: `mcp${servers.length + 1}-${Date.now().toString(36).slice(-4)}`,
+      id: `mcp${sequence}`,
       label: $<HTMLInputElement>('#mcp-label').value,
       kind,
       target: $<HTMLInputElement>('#mcp-target').value,
