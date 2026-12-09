@@ -10,9 +10,9 @@
  * connect button that cannot work.
  */
 import { invoke } from '@tauri-apps/api/core';
-import { fetch as nativeFetch } from '@tauri-apps/plugin-http';
 import { HttpTransport, StdioTransport, type McpServerConfig, type McpSpawner, type McpTransport } from './mcp';
-import { checkMcpRequest, describeMcpRequestProblem, parseMcpOrigin, type McpOrigin } from './mcp-http';
+import { parseMcpOrigin } from './mcp-http';
+import { postMcpFrame } from './mcp-http-transport';
 import { desktop } from './platform';
 
 /**
@@ -59,25 +59,23 @@ export function createNativeSpawner(): McpSpawner {
  * The stdio factory passes only the keys the user listed for this server; `mcp_stdio` filters them
  * against its own allow-list again. Neither side trusts the other.
  */
-export function createMcpTransportFactory(approvedOrigins: readonly McpOrigin[] = []): ((server: McpServerConfig) => McpTransport) | null {
+export function createMcpTransportFactory(): ((server: McpServerConfig) => McpTransport) | null {
   if (!desktop) return null;
   return (server) => {
     if (server.kind === 'http') {
-      // The desktop build only reaches endpoints compiled into its capability file, so a request to
-      // any other origin fails inside the plugin with "failed to fetch" — true, useless, and it
-      // looked like a bug. Checking the approved list first turns that into a sentence that says
-      // which address is missing and where to add it. It is not the security boundary: the plugin
-      // scope and the CSP `connect-src` are, and both still refuse anything they do not list.
-      return new HttpTransport(server, (url, init) => {
-        const bodyBytes = typeof init.body === 'string' ? new TextEncoder().encode(init.body).length : 0;
-        const check = checkMcpRequest({
-          url,
-          method: String(init.method ?? 'POST'),
-          bodyBytes,
-          approved: approvedOrigins,
-        });
-        if (!check.ok) throw new Error(describeMcpRequestProblem(check.problem));
-        return nativeFetch(url, init);
+      // The request is made by Rust and the response arrives over IPC, because the webview cannot
+      // reach an arbitrary endpoint: tauri-plugin-http's capability scope and the CSP `connect-src`
+      // directive both refuse it. `postMcpFrame` splits the configured target into the origin the
+      // native side re-checks against the approval list and the path it may request.
+      //
+      // The `fetch`-shaped adapter below still exists because `HttpTransport` owns the framing,
+      // streaming and size bounds; only the transport call changed.
+      return new HttpTransport(server, async (_url, init) => {
+        const frame = typeof init.body === 'string' ? init.body : '';
+        const text = await postMcpFrame(server.target, frame);
+        // `HttpTransport` reads `content-type` to decide between JSON and SSE; the native command
+        // returns a complete body, so presenting it as JSON keeps one code path for both.
+        return new Response(text, { status: 200, headers: { 'content-type': 'application/json' } });
       });
     }
     const spawner = createNativeSpawner();

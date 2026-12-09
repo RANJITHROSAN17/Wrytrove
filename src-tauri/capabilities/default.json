@@ -61,7 +61,11 @@
   "allow-mcp-write",
   "allow-mcp-read-line",
   "allow-mcp-stop",
-  "allow-mcp-status"
+  "allow-mcp-status",
+  "allow-mcp-http-hosts",
+  "allow-mcp-http-approve",
+  "allow-mcp-http-forget",
+  "allow-mcp-http-request"
  ],
  "webviews": [
   "main"
