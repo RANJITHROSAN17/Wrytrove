@@ -110,11 +110,12 @@ specs did not run), no Rust toolchain, no Windows machine, and no live Ollama/Ar
     own version and kept it whatever the server answered. It now records the version the server
     chose, accepts the older published versions it can actually speak, and fails loudly when a
     server insists on a version this build does not implement — rather than continuing on a guess.
-24. **Selecting Arabic laid the entire English interface out right-to-left.** Only a few strings are
-    translated, so setting `dir="rtl"` on the document root reversed an English shell; the earlier
-    fix marked individual strings, but the root flip stayed. The root now stays LTR and the editor
-    pane no longer depends on an RTL ancestor that no longer occurs. The language toast says what
-    actually changes.
+24. **Corrected during review: the "root RTL is a bug" claim was wrong.** I briefly forced
+    `dir="ltr"` on the document root for Arabic and it broke the browser suite on both Linux and
+    Windows — the RTL root is a documented, tested contract, and marking each *untranslated* string
+    LTR is what keeps mixed content readable. Reverted to `getDirection(locale)`; the editor pane
+    keeps its own LTR override. Recorded here because a wrong "fix" is worth as much as a right one:
+    the earlier per-string marking was the fix, and the root flip was never the defect.
 
 ## What is still open (and why)
 

@@ -2468,10 +2468,10 @@ class WrytroveApp {
     const locale: LocaleId = resolveLocale(this.settings.locale);
     this.settings.locale = locale;
     document.documentElement.lang = locale;
-    // Deliberately not `getDirection(locale)`: only a handful of strings are translated and the
-    // shell is English, so flipping the whole document to RTL laid English text out backwards.
-    // Each translated string carries its own dir (see applyTr/markDirection); the shell stays LTR.
-    document.documentElement.dir = 'ltr';
+    // The document follows the chosen locale so an Arabic shell reads right-to-left. English
+    // fallbacks inside it are marked `dir="ltr"` individually (see applyTr/markDirection) — that,
+    // not suppressing the root direction, is what keeps mixed content readable.
+    document.documentElement.dir = getDirection(locale);
     $<HTMLSelectElement>('#setting-locale').value = locale;
     this.applyTr($('#settings-recovery-footnote'), 'recovery.notBackup');
     this.applyTr($('#setting-keybindings-reset'), 'keybindings.reset');
