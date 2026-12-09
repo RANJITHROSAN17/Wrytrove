@@ -157,6 +157,26 @@ specs did not run), no Rust toolchain, no Windows machine, and no live Ollama/Ar
     `package.json`, to the chords the binding table actually ships, and to the four cases autosave
     refuses — so the next drift fails a test instead of reaching a reader.
 
+### Rust dependency advisories (the "7 vulnerabilities" question, answered)
+
+34. **`npm audit` could never have seen these.** It does not read `src-tauri/Cargo.lock`, so a Rust
+    advisory never reached the gate that runs on every pull request. Resolving the public RustSec
+    database against the locked versions by hand found **ten** matches and, after filtering out
+    advisories whose `unaffected` range covers the locked version, **four real ones**:
+    `serde_json` 1.0.154 against RUSTSEC-2026-0649 (RawValue validation bypass), RUSTSEC-2026-0650
+    (stack overflow on untrusted input), RUSTSEC-2026-0659 (non-UTF-8 error message), and `url`
+    2.5.8 against RUSTSEC-2026-0592 (`Url::origin()` stack overflow on nested `blob:` URLs). Upgraded
+    to `serde_json` 1.0.157 and `url` 2.5.9 with checksums read from the crates.io index, not guessed.
+35. **The remaining five are unmaintained notices, not defects**: `bincode`, `chrono`, `zvariant`,
+    `zvariant_derive` and `zbus_names` have no patch release at all, and three of those reach only the
+    Linux GTK/D-Bus tree. `ring` looked like a sixth but the advisory's own `unaffected = [">= 0.17"]`
+    covers the locked 0.17.14 — it was never vulnerable, and the checker refused to let it sit in the
+    ignore list.
+36. **`npm run audit:rust` makes this repeatable.** It runs in CI next to `audit:static`, fails on
+    any advisory with an available fix, and fails on a stale exemption. Seven tests drive the real
+    script against fixture lockfiles and a synthetic advisory database, including a range syntax it
+    does not understand (which fails rather than assuming safety).
+
 ### Attempted and deliberately abandoned
 
 28. **Manual chunk splitting made startup worse, so it was reverted.** The build warns that the entry
