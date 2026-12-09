@@ -151,6 +151,12 @@ specs did not run), no Rust toolchain, no Windows machine, and no live Ollama/Ar
     reachable. This is a documentation defect with a security cause: see below.
 32. A duplicated doc comment next to an unrelated method is gone.
 
+33. **The user guide documented a build that no longer exists.** It still said "0.4.0 candidate" for
+    the only installed-app smoke test, named a `glib` version that had moved, and said nothing about
+    autosave or the widened shortcut table. `tests/docs-version.test.ts` now ties the guide to
+    `package.json`, to the chords the binding table actually ships, and to the four cases autosave
+    refuses — so the next drift fails a test instead of reaching a reader.
+
 ### Attempted and deliberately abandoned
 
 28. **Manual chunk splitting made startup worse, so it was reverted.** The build warns that the entry

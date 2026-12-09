@@ -248,10 +248,26 @@ The caret stays in the editor after menu actions, toolbar buttons, dialogs and s
 - After a committed native save or folder-note write, Wrytrove re-reads the file it left behind and compares it with the one it replaced: on Windows the read-only, hidden and system attributes plus the read-only flag, and on Unix the permission bits. A dismissible notice appears **only** when that comparison finds a difference, or when the file could not be read back at all. An ordinary save, a first save of a new file, and a save whose report is missing or unrecognized show no notice. This is a comparison of what the editor can see, not a durability guarantee: Windows ACLs, ownership, timestamps and extended attributes are still not verified, because the staged file is created fresh beside the destination and inherits only the parent directory's inheritable entries. Creating an empty note without writing a template does not use this save transaction. Keep backups and verify important metadata separately.
 - Native save errors identify the operation that failed, such as creating, writing or flushing the temporary file, checking the destination, or replacing it. If the replacement result or IPC outcome is uncertain, check the destination before retrying; the editor keeps your unsaved text. A reported stage is not proof of crash durability, metadata preservation or rollback. Directory sync is best-effort where available, and Windows directory replacement is not separately flushed.
 - Recovery is best-effort and is not an encrypted vault. If the app cannot refresh a clean restored file from disk, it displays the locally stored copy and warns; unsaved drafts retain their original disk hash for the next save check.
-- An installed file association and command-line launch handler are configured but require verification on consumer Windows machines. An unsigned 0.4.0 candidate passed a targeted installed-app smoke test with synthetic data on a GitHub-hosted Windows Server 2025 VM, including new-file save, external-edit conflict, two-root search and creation, a name collision, compact Settings and preparing a selection for Arena. The Windows test did not open or authenticate with Arena or exercise a real model. Consumer Windows 10/11, file associations, scaling and broader native behavior still require validation before release. Earlier Linux Tauri tests exercised local file paths, a stubbed browser launch, Markdown and a mock Ollama endpoint. These are not a full security, accessibility or interoperability assessment.
+- An installed file association and command-line launch handler are configured but require verification on consumer Windows machines. An unsigned 0.4.0 candidate (an older build; see `CHANGELOG.md` for what the current version contains) passed a targeted installed-app smoke test with synthetic data on a GitHub-hosted Windows Server 2025 VM, including new-file save, external-edit conflict, two-root search and creation, a name collision, compact Settings and preparing a selection for Arena. The Windows test did not open or authenticate with Arena or exercise a real model. Consumer Windows 10/11, file associations, scaling and broader native behavior still require validation before release. Earlier Linux Tauri tests exercised local file paths, a stubbed browser launch, Markdown and a mock Ollama endpoint. These are not a full security, accessibility or interoperability assessment.
 - With working session recovery enabled, a normal native-window close keeps unsaved tabs in the local recovery snapshot rather than prompting for each one. Closing an individual dirty tab prompts. If recovery is disabled, paused, or a close-time snapshot fails, the app prompts about unsaved tabs. Recovery is not a backup.
-- The Rust lockfile contains `glib` 0.18.5 through Linux GTK/WebKit dependencies, with an outstanding upstream [advisory](https://github.com/advisories/GHSA-wrw7-89jp-8q8g). The Windows target dependency tree does not select `glib`; Linux builds need an upstream-compatible fix. This is not a complete security assessment.
+- The Rust lockfile pulls `glib` in through Linux GTK/WebKit dependencies, and upstream advisories have been filed against it. The exact version is in `src-tauri/Cargo.lock`, which is the only copy of that fact worth trusting; the Windows target dependency tree does not select `glib`, so the Windows build is unaffected, while Linux builds need an upstream-compatible fix. `npm audit` reports nothing because it never reads `Cargo.lock` — Dependabot's security tab covers both ecosystems, so check it there rather than here. This is not a complete security assessment.
 - Accessibility, high-contrast themes, localization, security review, signed release infrastructure, benchmark numbers, and updates are still release blockers. No comparative speed or memory advantage is claimed without measurement.
+
+## Autosave
+
+Autosave is off by default and lives in Settings. When it is on, a file that already has a location is
+written two seconds after you stop typing. It deliberately does **not** cover four cases, because
+each one needs a decision a timer must not make for you:
+
+- **A page that has never been saved.** It has no destination, so autosave says so once instead of
+  inventing a filename or opening a file picker.
+- **A browser download.** Writing a "copy" on a timer would create files you never asked for.
+- **A file with mixed line endings.** Saving normalizes them irreversibly, so it waits for your Save.
+- **A file over 512K characters.** A background write on a large buffer is when an editor feels frozen.
+
+It also skips a file that changed on disk outside Wrytrove: that needs the overwrite / save-a-copy
+question, and a dialog appearing while you type is worse than a tab that stays unsaved. Autosave is a
+convenience on top of `Ctrl+S`, not a replacement for it, and it is not a backup.
 
 ## Shortcuts
 
@@ -276,6 +292,13 @@ The caret stays in the editor after menu actions, toolbar buttons, dialogs and s
 | Zoom in / out / reset | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
 | Dictate (start / stop) | `Ctrl+Shift+M` |
 | Request AI / accept / dismiss | `Ctrl+Shift+Space` / `Tab` / `Esc` |
+
+New, open, save, save as, close tab, find, replace, quick open, go to line, split view, Settings,
+command palette and Ask Document all have editable rows in Settings → Custom shortcuts. Inline
+formatting chords (`Ctrl+B`, `Ctrl+I`, `Ctrl+K`) and tab cycling stay fixed: their meaning depends on
+what is selected, so they are resolved before your bindings are consulted. A chord that this app could
+never fire — anything not starting with `Ctrl` — is refused when you type it rather than saved and
+silently ignored.
 
 ## Development and tests
 
