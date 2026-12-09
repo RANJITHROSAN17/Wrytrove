@@ -50,6 +50,13 @@ const LOCALE_BUNDLES: Readonly<Record<LocaleId, Partial<LocaleMessages>>> = {
   },
 };
 
+/** The locale's name in its own script, for status messages. */
+export function localeName(locale: LocaleId): string {
+  if (locale === 'ta') return 'தமிழ்';
+  if (locale === 'ar') return 'العربية';
+  return 'English';
+}
+
 export function getDirection(locale: LocaleId): LocaleDirection {
   return locale === 'ar' ? 'rtl' : 'ltr';
 }

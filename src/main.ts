@@ -11,7 +11,7 @@ import { allLanguages, applyEditorExtensions, applyFocus, clearGhost, createEdit
 import { inspectNativeFile, LargeFileView } from './large-file-view';
 import { currentEditableFileLimit } from './large-file-policy';
 import { MAX_FILE_BYTES, MAX_FILE_MIB, decodeFile, encodeFile, sha256, type LineEnding, type TextEncoding } from './encoding';
-import { getDirection, resolveLocale, resolveMessage, t, type LocaleId, type LocaleKey } from './i18n';
+import { getDirection, localeName, resolveLocale, resolveMessage, t, type LocaleId, type LocaleKey } from './i18n';
 import {
   COMMAND_ACTIONS,
   detectKeybindingConflicts,
@@ -2468,7 +2468,10 @@ class WrytroveApp {
     const locale: LocaleId = resolveLocale(this.settings.locale);
     this.settings.locale = locale;
     document.documentElement.lang = locale;
-    document.documentElement.dir = getDirection(locale);
+    // Deliberately not `getDirection(locale)`: only a handful of strings are translated and the
+    // shell is English, so flipping the whole document to RTL laid English text out backwards.
+    // Each translated string carries its own dir (see applyTr/markDirection); the shell stays LTR.
+    document.documentElement.dir = 'ltr';
     $<HTMLSelectElement>('#setting-locale').value = locale;
     this.applyTr($('#settings-recovery-footnote'), 'recovery.notBackup');
     this.applyTr($('#setting-keybindings-reset'), 'keybindings.reset');
@@ -4082,7 +4085,9 @@ class WrytroveApp {
     $('#setting-locale').addEventListener('change', (event) => {
       this.settings.locale = resolveLocale((event.target as HTMLSelectElement).value);
       this.persistSettings();
-      this.toast(`Language: ${this.settings.locale} (${getDirection(this.settings.locale).toUpperCase()})`);
+      const rtl = getDirection(this.settings.locale) === 'rtl';
+      // Say what actually changed: translated strings turn RTL, the surrounding interface does not.
+      this.toast(rtl ? `Language: ${localeName(this.settings.locale)} · translated text runs right-to-left` : `Language: ${localeName(this.settings.locale)}`);
     });
     $('#setting-keybindings-reset').addEventListener('click', () => {
       this.settings.keybindings = resetKeybindings();

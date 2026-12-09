@@ -696,7 +696,9 @@ button.ask-citation-badge.verified:hover { border-color: var(--accent-strong); b
 .workspace-trust-badge.trusted { border-color: var(--accent-strong); color: var(--accent-strong); }
 .workspace-trust-badge:hover { background: var(--hover); }
 
-html[dir="rtl"] .editor .cm-editor { direction: ltr; text-align: left; }
+/* The editor pane holds source text, so it stays LTR whatever direction the surrounding UI uses.
+   This used to hang off html[dir="rtl"], which no longer happens because the shell is always LTR. */
+.editor .cm-editor { direction: ltr; text-align: left; }
 
 /* Bounded large-file windows live outside the editor and its document state. */
 .large-file-modal { width: min(58rem, calc(100vw - 2rem)); }

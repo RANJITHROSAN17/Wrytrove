@@ -108,6 +108,31 @@ describe('client handshake', () => {
     expect(client.listTools()).toHaveLength(2);
   });
 
+  it('advertises the real app version and accepts a version the server negotiates down to', async () => {
+    const transport = new FakeTransport(null, (request) => {
+      if (request.method === 'initialize') return { protocolVersion: '2025-06-18', serverInfo: { name: 'fake', version: '1.2.3' }, capabilities: {} };
+      if (request.method === 'tools/list') return toolList;
+      return {};
+    });
+    const client = new McpClient({ server, transport });
+    await client.connect();
+    const init = JSON.parse(transport.sent[0]);
+    expect(init.params.clientInfo.name).toBe('Wrytrove');
+    // Not a hard-coded release string: it must match the version the build actually reports.
+    expect(init.params.clientInfo.version).toBe(__APP_VERSION__);
+    expect(client.getProtocolVersion()).toBe('2025-06-18');
+  });
+
+  it('refuses a protocol version it does not implement instead of continuing on a guess', async () => {
+    const transport = new FakeTransport(null, (request) => {
+      if (request.method === 'initialize') return { protocolVersion: '1999-01-01', serverInfo: { name: 'fake', version: '1.2.3' }, capabilities: {} };
+      return {};
+    });
+    const client = new McpClient({ server, transport });
+    await expect(client.connect()).rejects.toThrow(/1999-01-01/);
+    expect(client.getStatus().state).toBe('failed');
+  });
+
   it('reports a failed handshake instead of pretending to be ready', async () => {
     const transport = new FakeTransport(null, () => {
       throw new Error('handshake exploded');

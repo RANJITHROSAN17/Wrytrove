@@ -28,7 +28,16 @@
 import { boundedJson, boundedLines } from './bounded-json';
 import type { ToolBroker, WorkspaceTrustGate } from './tool-broker';
 
+/** Injected at build time by Vite; the tests define it too, so this never reads a stale literal. */
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.0.0';
+
 export const MCP_PROTOCOL_VERSION = '2026-07-28';
+/**
+ * Versions this client can also speak. A server may answer `initialize` with an older version it
+ * supports; MCP requires the client to accept the negotiated version rather than insist on its own,
+ * so the handshake records whatever the server chose instead of silently disagreeing with it.
+ */
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = [MCP_PROTOCOL_VERSION, '2025-11-25', '2025-06-18', '2024-11-05'];
 export const MCP_MAX_MESSAGE_BYTES = 512 * 1024;
 export const MCP_MAX_TOOLS = 500;
 export const MCP_MAX_TOOL_NAME = 128;
@@ -266,6 +275,8 @@ export class McpClient {
   private pending = new Map<number, RpcPending>();
   private status: McpServerStatus;
   private tools: McpToolDescriptor[] = [];
+  /** The version the server actually agreed to, not the one we asked for. */
+  protocolVersion = MCP_PROTOCOL_VERSION;
 
   constructor(private readonly options: McpClientOptions) {
     this.status = {
@@ -280,6 +291,11 @@ export class McpClient {
 
   getStatus(): McpServerStatus {
     return this.status;
+  }
+
+  /** Version negotiated with this server; useful in diagnostics when a call misbehaves. */
+  getProtocolVersion(): string {
+    return this.protocolVersion;
   }
 
   listTools(): readonly McpToolDescriptor[] {
@@ -298,9 +314,16 @@ export class McpClient {
       const result = asRecord(await this.request('initialize', {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: { tools: {} },
-        clientInfo: { name: 'Wrytrove', version: '0.6.0' },
+        clientInfo: { name: 'Wrytrove', version: APP_VERSION },
       }));
       const serverInfo = asRecord(result?.serverInfo);
+      // Negotiation, not assertion: the server's choice wins if it is one we listed, and an
+      // unrecognised version is reported rather than pretended to work.
+      const negotiated = typeof result?.protocolVersion === 'string' ? result.protocolVersion : MCP_PROTOCOL_VERSION;
+      if (!MCP_SUPPORTED_PROTOCOL_VERSIONS.includes(negotiated)) {
+        throw new Error(`The MCP server requires protocol ${negotiated}, which this build does not support.`);
+      }
+      this.protocolVersion = negotiated;
       await this.notify('notifications/initialized', {});
       const listed = parseToolList(await this.request('tools/list', {}));
       this.tools = listed;
