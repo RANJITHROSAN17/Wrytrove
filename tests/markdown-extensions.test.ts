@@ -57,7 +57,11 @@ describe('tags, tasks, callouts and math', () => {
     expect(hasExtensions('a [[link]]')).toBe(true);
     expect(hasExtensions('- [x] task')).toBe(true);
     expect(hasExtensions('> [!note]')).toBe(true);
-    expect(hasExtensions('price $4')).toBe(true);
+    // A lone `$` (a price, a shell variable) is not math: it must not force the whole
+    // preprocessing pass, and it must survive preprocessing untouched either way.
+    expect(hasExtensions('price $4')).toBe(false);
+    expect(hasExtensions('a $x^2$ inline')).toBe(true);
+    expect(hasExtensions('$$\nE = mc^2\n$$')).toBe(true);
     expect(preprocessMarkdown('price $4')).toBe('price $4');
   });
 });

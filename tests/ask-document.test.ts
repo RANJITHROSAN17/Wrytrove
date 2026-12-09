@@ -6,6 +6,7 @@ import {
   parseAndVerifyCitations,
   retrievePassages,
   runAskDocumentEvaluation,
+  type DocumentChunk,
   type AskEvalFixture,
 } from '../src/ask-document';
 import { previewAiPayload } from '../src/ai-provider';
@@ -179,5 +180,42 @@ describe('citation verification and 30-fixture synthetic evaluation', () => {
     expect(req.system).toContain('Not found in the sent scope.');
     expect(() => buildAskDocumentRequest({ model: 'llama3.2', question: '   ', passages: chunks })).toThrow(/question/u);
     expect(() => buildAskDocumentRequest({ model: 'bad model name!', question: 'hi', passages: chunks })).toThrow(/model/u);
+  });
+});
+
+describe('multilingual retrieval and flexible citations', () => {
+  const doc = [
+    '# திட்டம்', 'முதல் பத்தி: தமிழ் மொழியில் எழுதப்பட்ட குறிப்புகள் இங்கே உள்ளன.',
+    '# مشروع', 'الفقرة الثانية تتحدث عن المشروع العربي والملاحظات المهمة.',
+    '# 計画', '三番目の段落は日本語の計画について書かれています。',
+    '# English', 'The fourth paragraph talks about the release checklist.',
+  ].join('\n');
+
+  it('retrieves the matching passage for Tamil, Arabic and Japanese questions', async () => {
+    const chunks = await chunkDocument(doc, { sourceId: 'multi', linesPerChunk: 2, overlapLines: 0 });
+    for (const [question, expected] of [
+      ['தமிழ் மொழி எங்கே?', 'தமிழ்'],
+      ['أين المشروع العربي والملاحظات؟', 'العربي'],
+      ['日本語の計画は?', '日本語'],
+    ] as const) {
+      const top = retrievePassages(chunks, question, 1)[0];
+      expect(top, question).toBeDefined();
+      expect(top.chunk.text).toContain(expected);
+    }
+  });
+
+  it('verifies the citation spellings models actually emit', () => {
+    const chunks: DocumentChunk[] = [
+      { chunkId: 'chunk-1', sourceId: 's', sourceRevision: null, lineStart: 1, lineEnd: 10, byteStart: 0, byteEnd: 10, sha256: 'a', text: 'one' },
+      { chunkId: 'chunk-2', sourceId: 's', sourceRevision: null, lineStart: 11, lineEnd: 20, byteStart: 11, byteEnd: 20, sha256: 'b', text: 'two' },
+    ];
+    const result = parseAndVerifyCitations('Answer [Chunk 1] and [chunk-2, chunk-9] and [chunk 2 L5-8].', chunks);
+    expect(result.citations.map((c) => [c.chunkId, c.verified])).toEqual([
+      ['chunk-1', true],
+      ['chunk-2', true],
+      ['chunk-9', false],
+      ['chunk-2', false], // line range outside chunk-2 (11-20)
+    ]);
+    expect(result.unverifiableCount).toBe(2);
   });
 });

@@ -14,6 +14,14 @@ fn main() {
         "access_revoke",
         "access_restore",
         "access_revoked_list",
+        // MCP stdio transport. Starting a child process is the most consequential permission in
+        // the app, so it exists as one narrow command that validates its own input in
+        // `mcp_stdio.rs` rather than as a shell capability.
+        "mcp_spawn",
+        "mcp_write",
+        "mcp_read_line",
+        "mcp_stop",
+        "mcp_status",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build the Tauri permission manifest");

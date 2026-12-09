@@ -6,6 +6,7 @@ import { DAILY_FORMATS, DEFAULT_DAILY_TEMPLATE, isSafeRelativePath, type DailyFo
 import { DEFAULT_SPEECH_ENDPOINT, LOCAL_SPEECH_ENDPOINTS, normalizeChunkMs, normalizeSpeechLanguage } from './dictation';
 import { resolveLocale, type LocaleId } from './i18n';
 import { resetKeybindings, sanitizeKeybindings, type KeybindingEntry } from './keybindings';
+import { sanitizeMcpServers, type McpServerConfig } from './mcp';
 
 export interface Settings {
   theme: 'dark' | 'light';
@@ -30,6 +31,11 @@ export interface Settings {
   minimap: boolean;
   /** Native/browser spell-check in the editor. Off by default for code-heavy use. */
   spellcheck: boolean;
+  /**
+   * Save already-saved files automatically after a pause in typing (`src/autosave.ts`). Off by
+   * default: an editor should not start writing to disk because an update made it able to.
+   */
+  autosave: boolean;
   /** Curl quotes, `--` and `...` into typographic characters as you type. */
   smart: boolean;
   /** Distraction-free writing switches (focus, typewriter, zen). */
@@ -45,6 +51,11 @@ export interface Settings {
   /** User-configurable keyboard shortcuts (`src/keybindings.ts`). */
   keybindings: KeybindingEntry[];
   /**
+   * MCP servers the user configured (`src/mcp.ts`). Configuration only — connecting still needs a
+   * trusted workspace and per-tool consent, both of which are session state and never persisted.
+   */
+  mcpServers: McpServerConfig[];
+  /**
    * Dictation against a speech server on this computer. `enabled` is session-only consent, like
    * `aiEnabled`: it is never restored from storage, so every launch starts with the microphone off.
    */
@@ -54,12 +65,13 @@ export interface Settings {
 export const defaults: Settings = {
   theme: 'dark', wrap: false, recovery: true, recoveryEncryption: false, fontSize: 14, tabSize: 4, aiEnabled: false,
   model: DEFAULT_MODEL, sidebar: true, rememberRecent: false, recentFiles: [],
-  fontFamily: 'editor', maxLineLength: 0, minimap: false, spellcheck: false, smart: false,
+  fontFamily: 'editor', maxLineLength: 0, minimap: false, spellcheck: false, smart: false, autosave: false,
   focus: sanitizeFocus(null), goal: { target: 0, date: '' },
   daily: { format: 'yyyy-mm-dd', template: DEFAULT_DAILY_TEMPLATE, folder: 'Daily' },
   capturePath: '',
   locale: 'en',
   keybindings: resetKeybindings(),
+  mcpServers: [],
   dictation: { enabled: false, endpoint: DEFAULT_SPEECH_ENDPOINT, chunkMs: 4000, language: 'en' },
 };
 export const SETTINGS_KEY = 'wrytrove.settings.v1';
@@ -120,6 +132,7 @@ export function loadSettings(): LoadedSettings {
           ? Math.min(200, Math.max(0, Math.trunc(saved.maxLineLength))) : 0,
         minimap: saved.minimap === true,
         spellcheck: saved.spellcheck === true,
+        autosave: saved.autosave === true,
         smart: saved.smart === true,
         focus: sanitizeFocus(saved.focus),
         // The date is stored as written; the UI decides whether it is still "today".
@@ -134,6 +147,7 @@ export function loadSettings(): LoadedSettings {
         capturePath: typeof saved.capturePath === 'string' && saved.capturePath.length <= 200 ? saved.capturePath : '',
         locale: resolveLocale(saved.locale),
         keybindings: sanitizeKeybindings(saved.keybindings),
+        mcpServers: sanitizeMcpServers((saved as { mcpServers?: unknown }).mcpServers),
         // Consent is never read back from storage; only the server choice is remembered.
         dictation: sanitizeDictation(saved.dictation),
       },

@@ -48,6 +48,22 @@ if (!browserCspMatch) {
 }
 
 const permissions = capabilities.permissions ?? [];
+// The MCP stdio transport starts child processes. It must stay a narrow, named command set —
+// never a shell capability, never a wildcard — so a future edit that grants `shell:*` fails here.
+const mcpPermissions = ['allow-mcp-spawn', 'allow-mcp-write', 'allow-mcp-read-line', 'allow-mcp-stop', 'allow-mcp-status'];
+for (const permission of mcpPermissions) {
+  if (!permissions.includes(permission)) failures.push(`capabilities: missing MCP permission ${permission}`);
+}
+for (const permission of permissions) {
+  const identifier = typeof permission === 'string' ? permission : permission?.identifier ?? '';
+  if (/^shell:|^process:|^mcp:\*/u.test(identifier)) failures.push(`capabilities: forbidden broad permission ${identifier}`);
+}
+const cargo = await text('src-tauri/Cargo.toml');
+if (/tauri-plugin-shell/u.test(cargo)) failures.push('Cargo.toml: the shell plugin must not be added; MCP stdio uses the narrow mcp_* commands');
+// Only the production half of the module matters; its own tests spawn a throwaway echo child.
+const mcpStdio = (await text('src-tauri/src/mcp_stdio.rs')).split('#[cfg(test)]')[0];
+forbidMatch('MCP stdio shell invocation', mcpStdio, /Command::new\(\s*"(?:sh|bash|cmd|powershell)"/u);
+forbidMatch('MCP stdio shell flag', mcpStdio, /args?\.push\(\s*"-(?:c|e)"\s*\)|"\/C"\s*\+/u);
 const httpPermission = permissions.find((/** @type {any} */ permission) => typeof permission === 'object' && permission.identifier === 'http:default');
 const openerPermission = permissions.find((/** @type {any} */ permission) => typeof permission === 'object' && permission.identifier === 'opener:allow-open-url');
 const httpUrls = httpPermission?.allow?.map((/** @type {any} */ entry) => entry.url).sort() ?? [];
@@ -108,16 +124,20 @@ forbidMatch('Markdown preview HTML insertion', markdownPreview, /\.innerHTML\b|i
 requireMatch('Markdown preview uses replacement DOM', markdownPreview, /replaceChildren\(/u);
 requireMatch('Markdown preview has an allowlist', markdownPreview, /ALLOWED_TAGS/u);
 
+/** @type {string[]} */
 const networkImportPaths = [];
 for (const relative of sourcePaths) {
   const source = await text(relative);
   if (source.includes("@tauri-apps/plugin-http")) networkImportPaths.push(relative);
 }
-const allowedNetworkImportPaths = ['src/ai.ts', 'src/arena.ts', 'src/dictation.ts'];
+// MCP HTTP transport lives behind the same native-fetch boundary as the AI providers; it has its
+// own URL allow-list problem, which is why the user supplies the URL explicitly and the request
+// carries `redirect: 'error'`.
+const allowedNetworkImportPaths = ['src/ai.ts', 'src/arena.ts', 'src/dictation.ts', 'src/mcp-transport.ts'];
 for (const path of networkImportPaths) {
   if (!allowedNetworkImportPaths.includes(path)) failures.push(`unexpected native HTTP import in ${path}`);
 }
-if (!networkImportPaths.includes('src/ai.ts') || !networkImportPaths.includes('src/arena.ts') || !networkImportPaths.includes('src/dictation.ts')) {
+if (!allowedNetworkImportPaths.every((path) => networkImportPaths.includes(path))) {
   failures.push('expected AI/speech transport modules are missing their explicit HTTP boundary');
 }
 
@@ -129,6 +149,6 @@ if (failures.length) {
   for (const failure of failures) console.error(`- ${failure}`);
   process.exitCode = 1;
 } else {
-  console.log('Static security audit passed: CSP, capability scope, forbidden dynamic HTML/code patterns (including innerHTML), Markdown DOM boundary, and HTTP import boundaries.');
+  console.log('Static security audit passed: CSP, capability scope, forbidden dynamic HTML/code patterns (including innerHTML), Markdown DOM boundary, HTTP import boundaries and the MCP process boundary.');
 }
 for (const warning of warnings) console.log(`Warning: ${warning}`);

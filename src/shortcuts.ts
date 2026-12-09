@@ -29,13 +29,12 @@ export interface EditorShortcutResolution {
   readonly reservedConflict: string | null;
 }
 
-/** Built-in unshifted Ctrl/Cmd chords that remain fixed outside user-configurable keybindings. */
-const BUILTIN_MOD_ACTIONS: Record<string, string> = {
-  n: 'new', w: 'close', h: 'replace', b: 'sidebar', p: 'quick-open', g: 'goto-line',
-};
-
-/** Actions owned by `src/keybindings.ts` defaults (when not overridden). */
-const CONFIGURABLE_DEFAULT_ACTIONS = new Set(['settings', 'save', 'open', 'find']);
+/**
+ * Chords whose meaning is decided before keybindings are consulted, because it depends on the
+ * buffer: `Ctrl+B` is bold inside a Markdown selection and toggle-sidebar everywhere else. These
+ * are the same entries as `RESERVED_NAVIGATION_CHORDS`, kept here as the resolution table.
+ */
+const FIXED_MOD_ACTIONS: Record<string, string> = { b: 'sidebar' };
 
 export interface ModShortcutContext {
   key: string;
@@ -48,7 +47,11 @@ export interface ModShortcutContext {
 }
 
 function resolveBuiltinShortcut(context: ModShortcutContext): ModShortcut {
-  const { key, shiftKey, altKey, markdownBuffer, hasSelection } = context;
+  const { shiftKey, altKey, markdownBuffer, hasSelection } = context;
+  // `KeyboardEvent.key` is uppercase when Shift is held ("F", not "f"), so every shifted chord used
+  // to miss this table and fall through to nothing: Ctrl+Shift+F and Ctrl+Shift+S were advertised in
+  // the menus and did nothing. Compare case-insensitively — the modifiers carry the meaning.
+  const key = context.key.toLowerCase();
   if (altKey) return null;
   if (!shiftKey) {
     if (key === 'i') return { kind: 'format', format: 'italic' };
@@ -58,10 +61,12 @@ function resolveBuiltinShortcut(context: ModShortcutContext): ModShortcut {
         ? { kind: 'format', format: 'bold' }
         : { kind: 'action', action: 'sidebar' };
     }
-    const builtin = BUILTIN_MOD_ACTIONS[key];
+    const builtin = FIXED_MOD_ACTIONS[key];
     if (builtin) return { kind: 'action', action: builtin };
   }
-  if (shiftKey && key === 's') return { kind: 'action', action: 'save-as' };
+  // Ctrl+Shift+S is Save As's own default row now, so it must NOT be answered here — otherwise the
+  // hard-coded answer wins and the editable row would be decorative. Ctrl+Shift+F stays: folder
+  // search has no binding row and is consulted before user bindings on purpose.
   if (shiftKey && key === 'f') return { kind: 'action', action: 'find-files' };
   return null;
 }
@@ -80,11 +85,11 @@ export function modShortcut(context: ModShortcutContext): ModShortcut {
   if (shiftKey) return null;
   const chord = formatChordFromKey(context);
   if (!chord) return null;
+  // Every row in the default table is now a real, remappable command — including New, Close,
+  // Replace, Save As, Quick Open, Go to Line and Split, which used to be answered by this
+  // function's own hard-coded table and so could never be rebound.
   const bound = resolveKeybinding(chord, DEFAULT_KEYBINDINGS);
-  if (bound && CONFIGURABLE_DEFAULT_ACTIONS.has(bound.action)) {
-    return { kind: 'action', action: bound.action };
-  }
-  return null;
+  return bound ? { kind: 'action', action: bound.action } : null;
 }
 
 /**

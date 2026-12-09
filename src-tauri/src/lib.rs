@@ -8,6 +8,7 @@ mod access_revocation;
 mod file_identity;
 mod journal_key;
 mod large_file;
+mod mcp_stdio;
 mod save_transaction;
 
 use save_transaction::{MetadataPreservation, PermissionAction, SaveCommit, SaveFailure, SavePhase};
@@ -92,6 +93,58 @@ async fn access_revoked_list(app: tauri::AppHandle) -> Result<Vec<String>, Strin
     let dir = data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || access_revocation::list(&dir))
         .await.map_err(|err| format!("Access task failed: {err}"))?
+}
+
+/* MCP stdio transport. Every command is a thin wrapper over `mcp_stdio`, which owns the rules:
+ * absolute executables only, filtered environment, one process per server, bounded reads. Nothing
+ * here decides whether a server *should* run — the workspace trust gate and the per-tool consent
+ * list in the webview do that, before the first byte is sent. */
+
+/// `WRYTROVE_MCP_UNAVAILABLE: ` is answered only when the caller is not the main webview, which
+/// the capability file already blocks; the prefix keeps the failure legible if that ever changes.
+#[tauri::command]
+async fn mcp_spawn(input: serde_json::Value) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || mcp_stdio::start(&input))
+        .await
+        .map_err(|err| format!("MCP task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn mcp_write(server_id: String, data: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || mcp_stdio::write(&server_id, &data))
+        .await
+        .map_err(|err| format!("MCP task failed: {err}"))?
+}
+
+/// Blocking read on the blocking pool: the webview awaits it, so the child's pace never blocks the
+/// UI thread. `None` means the server closed stdout (it exited).
+#[tauri::command]
+async fn mcp_read_line(server_id: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || mcp_stdio::read_line(&server_id))
+        .await
+        .map_err(|err| format!("MCP task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn mcp_stop(server_id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || mcp_stdio::stop(&server_id))
+        .await
+        .map_err(|err| format!("MCP task failed: {err}"))?
+}
+
+/// Diagnostics for the MCP panel: how many servers run and what the last one wrote to stderr. Kept
+/// narrow on purpose — no arguments, no environment, no message bodies.
+#[tauri::command]
+async fn mcp_status(server_id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        serde_json::json!({
+            "running": mcp_stdio::is_running(&server_id),
+            "runningCount": mcp_stdio::running_count(),
+            "stderr": mcp_stdio::stderr_tail(&server_id),
+        })
+    })
+    .await
+    .map_err(|err| format!("MCP task failed: {err}"))
 }
 
 #[tauri::command]
@@ -729,9 +782,16 @@ pub fn run() {
             collect_launch_files(app.handle(), std::env::args().collect(), &cwd);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![safe_write, take_launch_files, workspace_list_directory, workspace_read_file, workspace_file_version, large_file_inspect, large_file_range, workspace_create_entry, journal_key_load, access_revoke, access_restore, access_revoked_list])
-        .run(tauri::generate_context!())
-        .expect("error while running Wrytrove");
+        .invoke_handler(tauri::generate_handler![safe_write, take_launch_files, workspace_list_directory, workspace_read_file, workspace_file_version, large_file_inspect, large_file_range, workspace_create_entry, journal_key_load, access_revoke, access_restore, access_revoked_list, mcp_spawn, mcp_write, mcp_read_line, mcp_stop, mcp_status])
+        .build(tauri::generate_context!())
+        .expect("error while building Wrytrove")
+        .run(|_, event| {
+            // An MCP server is a child process. Leaving one running after the window closes would
+            // outlive the app that asked for it, so every exit path kills them all.
+            if let tauri::RunEvent::Exit = event {
+                mcp_stdio::stop_all();
+            }
+        });
 }
 
 #[cfg(test)]

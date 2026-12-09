@@ -123,5 +123,7 @@ export function preprocessMarkdown(source: string): string {
 
 /** True when a document contains any extension syntax, used to decide whether to preprocess. */
 export function hasExtensions(source: string): boolean {
-  return /\[\[|\]\]|(^|\s)#[\p{L}\p{N}]|\[[ xX]\]|\[![a-zA-Z]+\]|\$/mu.test(source);
+  // A lone `$` (a price, a shell variable) is not math and must not force the whole preprocessing
+  // pass; only a `$$` block or a `$…$` pair counts.
+  return /\[\[|\]\]|(^|\s)#[\p{L}\p{N}]|\[[ xX]\]|\[![a-zA-Z]+\]|\$\$|\$[^$\n]{1,400}\$/mu.test(source);
 }

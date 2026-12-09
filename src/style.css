@@ -676,11 +676,27 @@ button.ask-citation-badge.verified:hover { border-color: var(--accent-strong); b
 .move-note-edits li label { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
 .move-ambiguous-badge { margin-left: auto; font-size: 10px; font-weight: 600; color: var(--syntax-orange); border: 1px solid var(--syntax-orange); border-radius: 999px; padding: 1px 6px; }
 
+.mcp-section { margin-top: 14px; }
+.mcp-form { border: 1px solid var(--line-soft); border-radius: 8px; padding: 10px; margin: 8px 0; background: var(--surface); display: grid; gap: 6px; }
+.mcp-form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.mcp-server-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
+.mcp-server-list li { border: 1px solid var(--line-soft); border-radius: 6px; padding: 8px 10px; font-size: 12px; display: grid; gap: 4px; }
+.mcp-server-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mcp-server-head .mcp-state { font-size: 10.5px; border-radius: 999px; padding: 1px 8px; border: 1px solid var(--line); color: var(--muted); }
+.mcp-state.ready { border-color: var(--accent-strong); color: var(--accent-strong); }
+.mcp-state.failed { border-color: var(--syntax-orange); color: var(--syntax-orange); }
+.mcp-tool { display: flex; align-items: flex-start; gap: 8px; font-size: 11.5px; color: var(--muted); }
+.mcp-tool input { margin-top: 2px; }
+.mcp-tool strong { color: var(--text); font-weight: 600; }
+.mcp-tool small { display: block; color: var(--dim); }
+.mcp-warning { color: var(--syntax-orange); font-size: 11px; }
+
 .workspace-trust-badge { flex: 0 0 auto; font-size: 10px; font-weight: 600; border-radius: 999px; padding: 1px 6px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); cursor: pointer; }
 .workspace-trust-badge.untrusted { border-color: var(--syntax-orange); color: var(--syntax-orange); }
 .workspace-trust-badge.trusted { border-color: var(--accent-strong); color: var(--accent-strong); }
 .workspace-trust-badge:hover { background: var(--hover); }
 
+/* The editor pane holds source text, so it stays LTR even when an Arabic UI sets the page RTL. */
 html[dir="rtl"] .editor .cm-editor { direction: ltr; text-align: left; }
 
 /* Bounded large-file windows live outside the editor and its document state. */

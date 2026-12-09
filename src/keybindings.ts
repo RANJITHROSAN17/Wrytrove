@@ -2,8 +2,15 @@ export type CommandId =
   | 'settings.open'
   | 'commandPalette.open'
   | 'file.save'
+  | 'file.saveAs'
   | 'file.open'
+  | 'file.new'
+  | 'tab.close'
   | 'search.find'
+  | 'search.replace'
+  | 'workspace.quickOpen'
+  | 'editor.gotoLine'
+  | 'view.split'
   | 'ai.askDocument';
 
 export interface KeybindingEntry {
@@ -27,22 +34,32 @@ export const COMMAND_ACTIONS: Readonly<Record<CommandId, { action: string; label
   'settings.open': { action: 'settings', label: 'Open Settings' },
   'commandPalette.open': { action: 'command-palette', label: 'Command Palette' },
   'file.save': { action: 'save', label: 'Save' },
+  'file.saveAs': { action: 'save-as', label: 'Save As' },
   'file.open': { action: 'open', label: 'Open Files' },
+  'file.new': { action: 'new', label: 'New File' },
+  'tab.close': { action: 'close', label: 'Close Tab' },
   'search.find': { action: 'find', label: 'Find' },
+  'search.replace': { action: 'replace', label: 'Replace' },
+  'workspace.quickOpen': { action: 'quick-open', label: 'Quick Open' },
+  'editor.gotoLine': { action: 'goto-line', label: 'Go to Line' },
+  'view.split': { action: 'toggle-split', label: 'Toggle Split View' },
   'ai.askDocument': { action: 'ai-ask', label: 'Ask Document' },
 };
 
-/** Built-in navigation and workbench chords that custom keybindings must never override or break. */
+/**
+ * Chords the editor and the tab strip own directly, so a custom binding must never take them.
+ *
+ * This list is deliberately short. New, Close, Replace, Save As, Quick Open, Go to Line and Split
+ * used to be here *and* hard-coded in the keydown resolver, which is why they could not be
+ * remapped: the built-in check ran before user bindings and won every time. They are now ordinary
+ * `DEFAULT_KEYBINDINGS` rows. What is left is what genuinely has another meaning before bindings are
+ * consulted — inline formatting (`Ctrl+B`/`I`/`K`, where `Ctrl+B` is bold inside a Markdown selection
+ * and toggle-sidebar everywhere else), folder search, and tab cycling.
+ */
 export const RESERVED_NAVIGATION_CHORDS: ReadonlyMap<string, string> = new Map([
-  ['Ctrl+N', 'New file'],
-  ['Ctrl+W', 'Close tab'],
-  ['Ctrl+H', 'Replace'],
   ['Ctrl+B', 'Toggle sidebar / Bold'],
   ['Ctrl+I', 'Italic'],
   ['Ctrl+K', 'Link'],
-  ['Ctrl+P', 'Quick open'],
-  ['Ctrl+G', 'Go to line'],
-  ['Ctrl+Shift+S', 'Save as'],
   ['Ctrl+Shift+F', 'Find in folder'],
   ['Ctrl+Tab', 'Next tab'],
   ['Ctrl+Shift+Tab', 'Previous tab'],
@@ -52,10 +69,35 @@ export const DEFAULT_KEYBINDINGS: readonly KeybindingEntry[] = [
   { commandId: 'settings.open', chord: 'Ctrl+,', protected: true },
   { commandId: 'commandPalette.open', chord: 'Ctrl+Shift+P', protected: true },
   { commandId: 'file.save', chord: 'Ctrl+S' },
+  { commandId: 'file.saveAs', chord: 'Ctrl+Shift+S' },
   { commandId: 'file.open', chord: 'Ctrl+O' },
+  { commandId: 'file.new', chord: 'Ctrl+N' },
+  { commandId: 'tab.close', chord: 'Ctrl+W' },
   { commandId: 'search.find', chord: 'Ctrl+F' },
+  { commandId: 'search.replace', chord: 'Ctrl+H' },
+  { commandId: 'workspace.quickOpen', chord: 'Ctrl+P' },
+  { commandId: 'editor.gotoLine', chord: 'Ctrl+G' },
+  { commandId: 'view.split', chord: 'Ctrl+\\' },
   { commandId: 'ai.askDocument', chord: 'Ctrl+Shift+A' },
 ];
+
+/**
+ * Every chord a row may legitimately hold. `formatChordFromKey` only ever produces `Ctrl+` with an
+ * optional `Shift`, so a binding outside that shape (a bare key, Alt, or a function key) would parse
+ * but can never fire. Rejecting it at the input is honest; silently storing a dead chord is not.
+ */
+export function isBindableChord(chord: string): boolean {
+  const parts = normalizeChord(chord).split('+');
+  if (parts[0] !== 'Ctrl') return false;
+  const rest = parts.slice(1);
+  const shifted = rest[0] === 'Shift';
+  const keys = shifted ? rest.slice(1) : rest;
+  if (keys.length !== 1) return false;
+  const key = keys[0];
+  if (!key) return false;
+  // Single characters, plus the named keys the resolver can be handed.
+  return key.length === 1 || ['Tab', 'Space'].includes(key);
+}
 
 const VALID_COMMAND_IDS = new Set<string>(DEFAULT_KEYBINDINGS.map((b) => b.commandId));
 const COMMAND_ORDER = new Map<CommandId, number>(DEFAULT_KEYBINDINGS.map((b, i) => [b.commandId, i]));

@@ -9,14 +9,16 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { allLanguages, applyEditorExtensions, applyFocus, clearGhost, createEditorState, findLanguage, hasGhost, languageCompartment, languageLabel, showGhost } from './editor';
 import { inspectNativeFile, LargeFileView } from './large-file-view';
+import { AUTOSAVE_DELAY_MS, autosaveNeedsDestination, shouldAutosave } from './autosave';
 import { currentEditableFileLimit } from './large-file-policy';
 import { MAX_FILE_BYTES, MAX_FILE_MIB, decodeFile, encodeFile, sha256, type LineEnding, type TextEncoding } from './encoding';
-import { getDirection, resolveLocale, t, type LocaleId, type LocaleKey } from './i18n';
+import { getDirection, localeName, resolveLocale, resolveMessage, t, type LocaleId, type LocaleKey } from './i18n';
 import {
   COMMAND_ACTIONS,
   detectKeybindingConflicts,
   detectReservedNavigationConflicts,
   getCommandChord,
+  isBindableChord,
   normalizeChord,
   resetKeybindings,
   sanitizeKeybindings,
@@ -49,6 +51,7 @@ import { makeReviewTarget, reviewTargetIsCurrent, type ReviewTarget } from './ch
 import { readWorkspaceFile, type OpenSearchDocument, type WorkspaceFile } from './workspace';
 import { buildCompareSources, chooseSplitDocId, computeCompareView, moveTabStep, reorderTabs, tabsToCloseOthers, tabsToCloseRight, type CompareSourceOption } from './tab-ops';
 import { Workbench } from './workbench';
+import { buildToolCatalog, composeToolAnswer, describeToolRequest, parseToolRequest, TOOL_REQUEST_INSTRUCTION, type ToolCatalogEntry } from './mcp-tools';
 import { MarkdownPreview } from './markdown-preview';
 import { ALLOWED_PREVIEW_TAGS, type PreviewNode } from './markdown-preview-contract';
 import { buildExportPlan, buildSelfContainedHtml, type ExportDocumentPlan } from './export-document';
@@ -61,7 +64,7 @@ import { extractOutline, headingAt, isMarkdownName, rankHeadings, type Heading }
 import { collectTags, extractWikiLinks, resolveWikiTarget } from './notes';
 import { INDEXABLE_EXTENSIONS, MAX_INDEX_FILE_BYTES, NoteIndex } from './note-index';
 import { CoalescingQueue, resolveSavedNote, type SavedNoteTarget } from './note-index-update';
-import { buildMinimapBars, minimapAvailable, viewportFraction, type MinimapBar } from './minimap';
+import { buildMinimapBars, minimapAvailable, viewportFraction, viewportMarker, type MinimapBar } from './minimap';
 import { computeTypewriterScrollTop, focusAnnouncement, focusClassList, focusLabel, isAnyFocusActive, FOCUS_CLASSES, type FocusSettings } from './focus-mode';
 import { DEFAULT_CAPTURE_SNIPPET, DEFAULT_CAPTURE_SUFFIX, DEFAULT_DAILY_TEMPLATE, MAX_CAPTURE_CHARS, expandDailyTemplate, humanDate, isoTime, dailyNotePath, isSafeRelativePath } from './daily';
 
@@ -144,6 +147,8 @@ class WrytroveApp {
   private view!: EditorView;
   private languageSerial = 0;
   private recoveryTimer = 0;
+  /** Idle timer for autosave; cleared whenever the buffer changes or the feature is switched off. */
+  private autosaveTimer = 0;
   private recoveryFailed = false;
   private recoveryQuotaExceeded = false;
   private recoveryMetadataSaved = false;
@@ -156,6 +161,9 @@ class WrytroveApp {
   private pendingReview = new Map<string, { draft: DraftInput; relation: RecoveryRelation }>();
   private diskCheckSerial = 0;
   private toastTimer = 0;
+  private lastGoalPersisted = '';
+  /** Document already warned about, so the "autosave needs a location" toast fires once per tab. */
+  private autosaveNoticeDoc: string | null = null;
   private aiTimer = 0;
   private aiGeneration = 0;
   private aiController: AbortController | null = null;
@@ -235,7 +243,13 @@ class WrytroveApp {
       showAiActions: () => this.showAiActions(),
       showAskDocument: () => this.showAskDocument(),
       getCommandShortcut: (action) => this.shortcutForAction(action),
-      dirtyWorkspacePaths: () => this.docs.filter((doc) => this.dirty(doc) && doc.displayPath).map((doc) => doc.displayPath!),
+      // `displayPath` is only kept for clean files, so a dirty workspace file is identified through
+      // its ref. Without the fallback, "unsaved edits block this move/replace" never fired for a
+      // file the user had typed into but not yet saved.
+      dirtyWorkspacePaths: () => this.docs
+        .filter((doc) => this.dirty(doc))
+        .map((doc) => refPath(doc.ref) ?? doc.displayPath)
+        .filter((path): path is string => !!path),
       activeWorkspaceRelative: () => this.active?.displayPath ?? null,
       rebuildNoteIndexAfterMove: async () => {
         this.invalidateNoteIndex();
@@ -325,6 +339,13 @@ class WrytroveApp {
       },
       recentPaths: () => this.settings.rememberRecent ? [...this.settings.recentFiles] : [],
       switchDocument: (id) => this.switchDoc(id),
+      // MCP configuration only. Connecting, consent and trust are session state and live in the
+      // workbench, so a saved setting can never by itself grant the ability to run anything.
+      mcpServers: () => this.settings.mcpServers,
+      saveMcpServers: (servers) => {
+        this.settings.mcpServers = [...servers];
+        this.persistSettings();
+      },
       openFolderNote: async (rootName, relative, template) => { await this.openFolderNote(rootName, relative, template); },
       appendToFolderNote: (rootName, relative, text, header) => this.appendToFolderNote(rootName, relative, text, header),
       onIndexChanged: (workspaceChanged) => {
@@ -535,6 +556,7 @@ class WrytroveApp {
       this.updateMarkdownPreview();
       this.scheduleTypewriterScroll();
       this.scheduleRecovery();
+      if (this.settings.autosave) this.scheduleAutosave();
       this.scheduleStats();
       this.cancelAi();
       this.renderAiStatus();
@@ -586,6 +608,44 @@ class WrytroveApp {
         };
       }),
     };
+  }
+
+  /**
+   * Debounce an autosave of the active document.
+   *
+   * Only the active tab is considered: a background tab cannot change while the user types, so it
+   * has nothing new to write, and writing tabs the user is not looking at would make an editor feel
+   * unpredictable. `saveDoc` is re-entrancy guarded, and `shouldAutosave` answers every case that
+   * needs a decision first.
+   */
+  private scheduleAutosave(): void {
+    window.clearTimeout(this.autosaveTimer);
+    if (!this.settings.autosave) return;
+    this.autosaveTimer = window.setTimeout(() => { void this.runAutosave(); }, AUTOSAVE_DELAY_MS);
+  }
+
+  private async runAutosave(): Promise<void> {
+    const doc = this.active;
+    if (!doc || !this.settings.autosave) return;
+    const decision = shouldAutosave({
+      refKind: doc.ref?.kind ?? null,
+      dirty: this.dirty(doc),
+      saving: doc.saving,
+      mixedLineEndings: doc.mixedLineEndings,
+      chars: doc.state.doc.length,
+    });
+    if (!decision.save) {
+      // Tell the user once, per document, that autosave is not going to cover this buffer — silence
+      // here is what makes people lose work believing autosave had them covered.
+      if (autosaveNeedsDestination({ refKind: doc.ref?.kind ?? null, dirty: this.dirty(doc), saving: doc.saving, mixedLineEndings: doc.mixedLineEndings, chars: doc.state.doc.length })
+        && this.autosaveNoticeDoc !== doc.id) {
+        this.autosaveNoticeDoc = doc.id;
+        this.toast('Autosave needs a location. Save this page once and it will be saved automatically after that.');
+      }
+      return;
+    }
+    if (await this.saveDoc(doc, false, true)) this.renderAiStatus();
+    else this.toast('Autosave could not write this file. Your changes are still here.');
   }
 
   private scheduleRecovery(): void {
@@ -836,6 +896,9 @@ class WrytroveApp {
     this.renderAll();
     void this.applyLanguage();
     this.scheduleRecovery();
+    // Switching away from a dirty tab is a natural save point: the user has stopped typing in it,
+    // and waiting for the idle timer would leave it dirty behind a tab they can no longer see.
+    if (this.settings.autosave) this.scheduleAutosave();
     this.view.focus();
     void this.checkActiveDisk();
   }
@@ -998,7 +1061,12 @@ class WrytroveApp {
     $('#save-metadata-warning').hidden = description.length === 0;
   }
 
-  private async saveDoc(doc: Doc, saveAs = false): Promise<boolean> {
+  /**
+   * Save without any UI of its own. Autosave must never open a dialog or take focus, so it only
+   * runs when `shouldAutosave` says the write needs no decision; this flag suppresses the "Saved X"
+   * toast that would otherwise fire every two seconds of typing.
+   */
+  private async saveDoc(doc: Doc, saveAs = false, quiet = false): Promise<boolean> {
     if (doc.saving) { this.toast('This file is already being saved.'); return false; }
     doc.saving = true;
     try {
@@ -1044,10 +1112,20 @@ class WrytroveApp {
       }
       if (outcome.nativeMetadata) this.reportNativeSaveMetadata(target.name, outcome.nativeMetadata);
       if (!sameTarget) doc.displayPath = null;
+      // Ask the store *before* the tab's hash moves to the freshly written digest: `canSave` compares
+      // the recorded base hash with the hash the file had when this save started.
+      const storeDecision = this.docStore.get(doc.id)
+        ? this.docStore.canSave(doc.id, storeRevisionAtSave, sameTarget ? doc.hash : null)
+        : null;
       doc.ref = target.ref; doc.name = target.name; doc.hash = outcome.digest; doc.sample = false;
-      if (this.docStore.get(doc.id)) {
-        const decision = this.docStore.canSave(doc.id, storeRevisionAtSave, sameTarget ? doc.hash : null);
-        this.docStore.markSaved(doc.id, decision.allowed ? storeRevisionAtSave : storeRevisionAtSave, outcome.digest, refPath(target.ref));
+      let storeStayedDirty = false;
+      if (storeDecision?.allowed) {
+        this.docStore.markSaved(doc.id, storeRevisionAtSave, outcome.digest, refPath(target.ref));
+      } else if (storeDecision) {
+        // The store entry moved on (or its base hash no longer matches) between this save starting
+        // and finishing. The bytes are on disk, so the save is real, but the store must stay dirty:
+        // marking it clean here is what let a stale entry suppress the next conflict.
+        storeStayedDirty = true;
       }
       this.diskChecks.delete(doc.id); ++this.diskCheckSerial;
       if (target.ref.kind === 'native') this.recordRecent(target.ref.path);
@@ -1055,7 +1133,11 @@ class WrytroveApp {
       this.renderAll(); if (doc.id === this.activeId) void this.applyLanguage();
       this.scheduleRecovery();
       this.enqueueSavedNote(target.ref, outcome.digest);
-      this.toast(target.ref.kind === 'download' ? 'A copy was downloaded. Browser preview cannot overwrite the original file.' : `Saved ${doc.name}.`);
+      if (!quiet) {
+        this.toast(target.ref.kind === 'download'
+          ? 'A copy was downloaded. Browser preview cannot overwrite the original file.'
+          : `Saved ${doc.name}.${storeStayedDirty ? ' It is still marked unsaved because the tab changed during the save.' : ''}`);
+      }
       // Clicking the toolbar save button leaves focus on that button, so anything typed, pasted or
       // dictated straight after a save would be dropped. A keyboard save is already here, which
       // makes this a no-op rather than a second code path.
@@ -1337,12 +1419,17 @@ class WrytroveApp {
       : `${status.remaining.toLocaleString()} words to today's goal of ${status.target.toLocaleString()}.`;
     const value = $('#setting-goal-value');
     if (value) value.textContent = status.met ? `Met (${status.words.toLocaleString()})` : `${status.words.toLocaleString()} of ${status.target.toLocaleString()}`;
+    // `renderGoal` runs on every statistics refresh, so persisting unconditionally meant a
+    // localStorage write (and a JSON serialisation) several times a second while typing.
     this.persistGoal();
   }
 
   private persistGoal(): void {
     // A goal is optional; losing it must never block editing.
-    saveGoalState(this.goalTracker.toJSON());
+    const state = this.goalTracker.toJSON();
+    const serialized = JSON.stringify(state);
+    if (serialized === this.lastGoalPersisted) return;
+    if (saveGoalState(state)) this.lastGoalPersisted = serialized;
   }
 
   private setGoal(target: number): void {
@@ -1357,8 +1444,11 @@ class WrytroveApp {
   private refreshOutline(text: string): void {
     const doc = this.active;
     if (!isMarkdownName(doc.name)) { this.outline = []; this.outlineKey = ''; this.renderOutline(); return; }
-    // Recompute only when the heading-bearing text changed, not on every keystroke.
-    const key = `${doc.id}:${doc.revision}:${text.length}`;
+    // `revision` advances on every document change (typing, disk reload, undo), so it is the exact
+    // key for "the text this outline was built from". A length component used to sit here as well,
+    // which was the wrong signal: replacing one heading with another of the same length would have
+    // been treated as unchanged if the revision did not move.
+    const key = `${doc.id}:${doc.revision}`;
     if (key === this.outlineKey) return;
     this.outlineKey = key;
     this.outline = extractOutline(text, { underline: /\.txt$/iu.test(doc.name) }).headings;
@@ -1756,18 +1846,23 @@ class WrytroveApp {
       context.fillRect(2, bar.y * height, Math.max(1, (holder.clientWidth - 4) * bar.width), barHeight);
     }
     context.globalAlpha = 1;
-    // Viewport marker, so the map answers "where am I" as well as "what is where".
+    // Viewport marker, so the map answers "where am I" as well as "what is where". It has to track
+    // the *scroll position*, not the caret: scrolling away from the caret used to leave the marker
+    // pinned to the caret's line, which then claimed you were somewhere you were not.
     const lines = this.active.state.doc.lines;
-    // Measuring the caret keeps this cheap on very large files, where blocks are not laid out.
-    const caret = this.active.state.selection.main.head;
-    const caretLine = this.active.state.doc.lineAt(caret).number;
-    const caretPos = Math.max(1, Math.min(lines, caretLine));
-    const visible = Math.max(1, Math.floor(this.view.scrollDOM.clientHeight / Math.max(14, this.settings.fontSize)));
-    const fraction = viewportFraction(lines, visible);
-    const top = ((caretPos - 1) / lines) * height;
+    const ranges = this.view.visibleRanges;
+    const firstRange = ranges[0];
+    const lastRange = ranges[ranges.length - 1];
+    const caretLine = this.active.state.doc.lineAt(this.active.state.selection.main.head).number;
+    const firstLine = firstRange ? this.active.state.doc.lineAt(firstRange.from).number : caretLine;
+    const lastLine = lastRange ? this.active.state.doc.lineAt(lastRange.to).number : firstLine;
+    const marker = ranges.length
+      ? viewportMarker(lines, firstLine, lastLine)
+      : { top: (Math.max(1, Math.min(lines, caretLine)) - 1) / Math.max(1, lines), height: viewportFraction(lines, Math.max(1, Math.floor(this.view.scrollDOM.clientHeight / Math.max(14, this.settings.fontSize)))) };
+    const top = marker.top * height;
     context.strokeStyle = accent;
     context.lineWidth = 1;
-    context.strokeRect(1.5, top + 0.5, holder.clientWidth - 3, Math.max(8, fraction * height));
+    context.strokeRect(1.5, top + 0.5, holder.clientWidth - 3, Math.max(8, marker.height * height));
   }
 
   private openGoalDialog(): void {
@@ -2381,6 +2476,7 @@ class WrytroveApp {
     $<HTMLSelectElement>('#setting-ruler').value = String(this.settings.maxLineLength);
     $('#setting-spellcheck').setAttribute('aria-checked', String(this.settings.spellcheck));
     $('#setting-minimap').setAttribute('aria-checked', String(this.settings.minimap));
+    $('#setting-autosave').setAttribute('aria-checked', String(this.settings.autosave));
     $('#setting-smart').setAttribute('aria-checked', String(this.settings.smart ?? false));
     $('#setting-focus').setAttribute('aria-checked', String(this.settings.focus.focus));
     $('#setting-typewriter').setAttribute('aria-checked', String(this.settings.focus.typewriter));
@@ -2398,6 +2494,26 @@ class WrytroveApp {
     return t(this.settings.locale, key, params);
   }
 
+  /**
+   * Translate and mark the result with the direction it is actually written in. Without the
+   * per-element `lang`/`dir`, an Arabic UI laid out its untranslated English fallbacks right-to-left.
+   */
+  private applyTr(element: Element | null, key: LocaleKey, params?: Readonly<Record<string, string>>): void {
+    if (!element) return;
+    const message = resolveMessage(this.settings.locale, key, params);
+    element.textContent = message.text;
+    element.setAttribute('lang', message.lang);
+    element.setAttribute('dir', message.dir);
+  }
+
+  /** The same, for strings the app writes directly rather than through a bundle key. */
+  private markDirection(element: Element | null, text: string): void {
+    if (!element) return;
+    const rtl = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/u.test(text);
+    const ltr = /[A-Za-z\u00c0-\u024f]/u.test(text);
+    element.setAttribute('dir', rtl && !ltr ? 'rtl' : 'ltr');
+  }
+
   private shortcutForAction(action: string): string | undefined {
     const entry = (Object.entries(COMMAND_ACTIONS) as [CommandId, { action: string; label: string }][])
       .find(([, meta]) => meta.action === action);
@@ -2408,20 +2524,33 @@ class WrytroveApp {
     const locale: LocaleId = resolveLocale(this.settings.locale);
     this.settings.locale = locale;
     document.documentElement.lang = locale;
+    // The document follows the chosen locale so an Arabic shell reads right-to-left. English
+    // fallbacks inside it are marked `dir="ltr"` individually (see applyTr/markDirection) — that,
+    // not suppressing the root direction, is what keeps mixed content readable.
     document.documentElement.dir = getDirection(locale);
     $<HTMLSelectElement>('#setting-locale').value = locale;
-    $('#settings-recovery-footnote').textContent = this.tr('recovery.notBackup');
-    $('#setting-keybindings-reset').textContent = this.tr('keybindings.reset');
-    $('#arena-cloud-consent-note').textContent = this.tr('security.cloudConsent');
+    this.applyTr($('#settings-recovery-footnote'), 'recovery.notBackup');
+    this.applyTr($('#setting-keybindings-reset'), 'keybindings.reset');
+    this.applyTr($('#arena-cloud-consent-note'), 'security.cloudConsent');
+    this.applyTr($('#setting-locale-coverage'), 'settings.localeCoverage');
 
     // Update shortcut <kbd> labels on customizable menu items and Save toolbar tooltip without
     // overriding default English button aria-labels used by Playwright & screen-reader locators.
+    // Every customizable command that appears in a menu keeps its <kbd> label in sync. Actions with
+    // no menu row simply match nothing, so the list can stay exhaustive.
     const menuBindings: [string, CommandId][] = [
       ['settings', 'settings.open'],
       ['command-palette', 'commandPalette.open'],
       ['save', 'file.save'],
+      ['save-as', 'file.saveAs'],
       ['open', 'file.open'],
+      ['new', 'file.new'],
+      ['close', 'tab.close'],
       ['find', 'search.find'],
+      ['replace', 'search.replace'],
+      ['quick-open', 'workspace.quickOpen'],
+      ['goto-line', 'editor.gotoLine'],
+      ['toggle-split', 'view.split'],
       ['ai-ask', 'ai.askDocument'],
     ];
     for (const [action, commandId] of menuBindings) {
@@ -2444,9 +2573,6 @@ class WrytroveApp {
     this.settings.keybindings = entries;
     const conflicts = detectKeybindingConflicts(entries);
     const reserved = detectReservedNavigationConflicts(entries);
-    const conflictMap = new Map(conflicts.map((c) => [c.chord.toLowerCase(), c]));
-    const reservedMap = new Map(reserved.map((r) => [r.chord.toLowerCase(), r]));
-
     for (const entry of entries) {
       const li = document.createElement('li');
       const left = document.createElement('span');
@@ -2465,11 +2591,15 @@ class WrytroveApp {
       input.autocomplete = 'off';
       input.addEventListener('change', () => {
         const normalized = normalizeChord(input.value);
-        if (!normalized) {
+        // Reject a chord that could never fire instead of storing one: this app only resolves
+        // Ctrl-based chords, so a bare letter or an Alt chord would look bound and do nothing.
+        if (!normalized || !isBindableChord(normalized)) {
           input.value = entry.chord;
-          status.textContent = 'Enter a shortcut chord such as Ctrl+K or Ctrl+Shift+L.';
+          status.textContent = 'Enter a shortcut chord that starts with Ctrl, such as Ctrl+K or Ctrl+Shift+L.';
+          status.classList.add('error');
           return;
         }
+        status.classList.remove('error');
         const next = entries.map((item) => item.commandId === entry.commandId
           ? { ...item, chord: normalized }
           : item);
@@ -2480,6 +2610,9 @@ class WrytroveApp {
       list.append(li);
     }
 
+    // Both branches are reached only when there is no conflict, so the old trailing
+    // `reservedMap.size === 0 && conflictMap.size === 0` test was always true; it is now the
+    // single success path, and every path sets the class it needs.
     if (conflicts.length > 0) {
       const first = conflicts[0];
       const winnerLabel = COMMAND_ACTIONS[first.commands[0]].label;
@@ -2489,7 +2622,7 @@ class WrytroveApp {
       const first = reserved[0];
       status.textContent = `Built-in navigation (${first.reservedFor}) keeps ${first.chord} active over custom assignment.`;
       status.classList.add('error');
-    } else if (reservedMap.size === 0 && conflictMap.size === 0) {
+    } else {
       status.textContent = 'No shortcut conflicts.';
       status.classList.remove('error');
     }
@@ -2515,7 +2648,11 @@ class WrytroveApp {
   private toggleTheme(): void { this.settings.theme = this.settings.theme === 'dark' ? 'light' : 'dark'; this.persistSettings(); }
 
   private toast(message: string): void {
-    const toast = $('#toast'); toast.textContent = message; toast.hidden = false;
+    const toast = $('#toast'); toast.textContent = message;
+    // Toasts mix translated and English text and user file names; mark the run direction so a
+    // filename or an English fallback inside an Arabic UI is not reordered.
+    this.markDirection(toast, message);
+    toast.hidden = false;
     window.clearTimeout(this.toastTimer); this.toastTimer = window.setTimeout(() => { toast.hidden = true; }, 4500);
   }
   private errorText(error: unknown): string { return error instanceof Error ? error.message : String(error); }
@@ -2707,7 +2844,7 @@ class WrytroveApp {
       case 'preview-markdown': this.toggleMarkdownPreview(); break;
       case 'dictate': this.toggleDictation(); break;
       case 'theme': this.toggleTheme(); break;
-      case 'settings': this.showDialog('settings-dialog'); void this.renderAccessLeases(); break;
+      case 'settings': this.showDialog('settings-dialog'); void this.renderAccessLeases(); this.workbench.renderMcpPanel(); break;
       case 'shortcuts': this.showDialog('help-dialog'); break;
       case 'ai': this.toggleAiPanel(); break;
       case 'about': await this.confirm('A little space for big ideas.', `Wrytrove ${__APP_VERSION__} is an open-source text and code editor. Your files stay yours. This is an early preview; save important work regularly.`, [{ id: 'ok', label: 'Sounds good', style: 'primary' }], 'ABOUT WRYTROVE'); break;
@@ -2725,7 +2862,6 @@ class WrytroveApp {
       case 'new-template': this.openTemplateDialog('template'); break;
       case 'tab-outline': this.showTabOutline(); break;
       case 'notes-panel': case 'sidebar-notes': this.toggleNotesPanel(); break;
-      case 'ai-ask': this.showAskDocument(); break;
       case 'build-index': void this.buildNoteIndex(true); break;
       case 'clear-index': this.indexEnabled = false; this.indexUpdates.cancel(); this.indexSnapshot = false; this.indexUpdateFailures.clear(); this.indexUpdateFailureOverflow = false; this.cancelNoteIndexRefresh(); this.noteIndex.clear(); this.indexStale = true; this.indexNeedsRefresh = true; this.indexProblem = null; this.toast('The local note index was cleared. Nothing on disk was changed.'); this.renderNotesPanel(); break;
       case 'focus-mode': this.toggleFocus('focus'); break;
@@ -2737,6 +2873,12 @@ class WrytroveApp {
       case 'zoom-out': this.zoom(-1); break;
       case 'zoom-reset': this.zoom('reset'); break;
       case 'goal': this.openGoalDialog(); break;
+      default:
+        // A `data-action` in the markup with no handler used to do nothing at all — the click was
+        // swallowed and the feature looked broken. Surface it instead of failing silently.
+        console.warn(`Wrytrove: no handler for action "${action}".`);
+        this.toast(`That command is not available in this build (“${action}”).`);
+        break;
     }
   }
 
@@ -3617,6 +3759,67 @@ class WrytroveApp {
     finally { this.askPreparing = false; }
   }
 
+  /**
+   * The MCP tools the user has approved in this session, for the Ask flow.
+   *
+   * Only approved tools are listed, and only when a trusted workspace owns the server. An empty
+   * list is not a degraded mode: it means Ask simply behaves as it always has.
+   */
+  private approvedMcpTools(): ToolCatalogEntry[] {
+    const registry = this.workbench.mcpRegistryForTools();
+    if (!registry) return [];
+    const entries: ToolCatalogEntry[] = [];
+    for (const server of this.settings.mcpServers) {
+      for (const tool of registry.tools(server.id)) {
+        if (registry.consent.has(server.id, tool.name)) {
+          entries.push({ serverId: server.id, serverLabel: server.label, tool });
+        }
+      }
+    }
+    return entries;
+  }
+
+  /**
+   * One tool turn, with a human in the middle.
+   *
+   * Returns the follow-up prompt when a tool ran, or `null` when there is nothing more to do. The
+   * model never gets a second tool turn: `composeToolAnswer` says so and the result is final.
+   */
+  private async runToolTurn(input: {
+    prepared: Awaited<ReturnType<WrytroveApp['prepareAskRequest']>> & object;
+    answer: string;
+    controller: AbortController;
+  }): Promise<string | null> {
+    const tools = this.approvedMcpTools();
+    if (!tools.length) return null;
+    const request = parseToolRequest(input.answer, tools);
+    if (!request) return null;
+    const entry = tools.find((item) => item.serverId === request.serverId && item.tool.name === request.toolName);
+    const registry = this.workbench.mcpRegistryForTools();
+    if (!entry || !registry) return null;
+    const described = describeToolRequest(request, entry);
+    const choice = await this.confirm(
+      described.title,
+      described.message,
+      [{ id: 'cancel', label: 'Do not run it' }, { id: 'run', label: 'Run tool', style: 'primary' }],
+      'TOOL APPROVAL',
+    );
+    if (choice !== 'run') {
+      this.renderAskStatus('Tool request declined. Nothing was run.');
+      return null;
+    }
+    this.renderAskStatus(`Running “${request.toolName}” on ${entry.serverLabel}…`);
+    try {
+      const workspaceId = this.workbench.trustedWorkspaceId();
+      if (!workspaceId) throw new Error('No trusted workspace is open.');
+      const result = await registry.callTool(workspaceId, request.serverId, request.toolName, request.args);
+      return composeToolAnswer({ question: input.prepared.request.question, request, result: result.content });
+    } catch (error) {
+      this.renderAskStatus(`The tool did not run: ${this.errorText(error)}`, true);
+      return null;
+    }
+  }
+
   private async executeAskDocumentRequest(): Promise<void> {
     const prepared = await this.prepareAskRequest();
     if (!prepared) return;
@@ -3680,8 +3883,14 @@ class WrytroveApp {
     const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, 60_000);
     try {
       aiAttemptLedger.record(confirmation.preview.payloadPreview);
-      const result = await executeProviderAskStream(
-        request,
+      // Approved MCP tools are offered to the model as a catalog, not as an ability to act. The
+      // model may answer with a single request; a person approves that request below.
+      const tools = this.approvedMcpTools();
+      const askRequest: AskProviderRequest = tools.length
+        ? { ...request, question: `${request.question}\n\n${TOOL_REQUEST_INSTRUCTION}\n\nAvailable tools:\n${buildToolCatalog(tools)}` }
+        : request;
+      let result = await executeProviderAskStream(
+        askRequest,
         (accumulated) => {
           partialStreamed = accumulated;
           if (!controller.signal.aborted) {
@@ -3694,6 +3903,28 @@ class WrytroveApp {
       if (scope === 'document' && (this.activeId !== docId || this.active.revision !== docRevision)) {
         this.renderAskStatus('The document changed while the model was working; stale answer discarded.', true);
         return;
+      }
+      // One tool turn, if the answer was a request rather than an answer.
+      if (tools.length) {
+        const followUp = await this.runToolTurn({ prepared, answer: result.answer, controller });
+        if (followUp) {
+          if (controller.signal.aborted) return;
+          this.renderAskStatus('Tool finished. Asking the model to use what it returned…');
+          try {
+            result = await executeProviderAskStream(
+              { ...askRequest, question: followUp },
+              (accumulated) => {
+                partialStreamed = accumulated;
+                if (!controller.signal.aborted) answerEl.textContent = accumulated;
+              },
+              controller.signal,
+            );
+          } catch (error) {
+            // A failed second hop must not hide the fact that the tool ran and its output exists.
+            this.renderAskStatus(`The follow-up answer failed: ${this.errorText(error)}. The tool output was received but not summarised.`, true);
+            return;
+          }
+        }
       }
       this.renderAskResult(result, workspaceMeta);
       const verifiedCount = result.citations.filter((c) => c.verified).length;
@@ -3923,7 +4154,9 @@ class WrytroveApp {
     $('#setting-locale').addEventListener('change', (event) => {
       this.settings.locale = resolveLocale((event.target as HTMLSelectElement).value);
       this.persistSettings();
-      this.toast(`Language: ${this.settings.locale} (${getDirection(this.settings.locale).toUpperCase()})`);
+      const rtl = getDirection(this.settings.locale) === 'rtl';
+      // Say what actually changed: translated strings turn RTL, the surrounding interface does not.
+      this.toast(rtl ? `Language: ${localeName(this.settings.locale)} · translated text runs right-to-left` : `Language: ${localeName(this.settings.locale)}`);
     });
     $('#setting-keybindings-reset').addEventListener('click', () => {
       this.settings.keybindings = resetKeybindings();
@@ -3988,6 +4221,15 @@ class WrytroveApp {
     $('#setting-smart').addEventListener('click', () => { this.settings.smart = !this.settings.smart; this.persistSettings(); });
     $('#setting-spellcheck').addEventListener('click', () => { this.settings.spellcheck = !this.settings.spellcheck; this.persistSettings(); this.toast(`Spell-check ${this.settings.spellcheck ? 'on' : 'off'}.`); });
     $('#setting-minimap').addEventListener('click', () => { this.settings.minimap = !this.settings.minimap; this.persistSettings(); this.drawMinimap(); });
+    $('#setting-autosave').addEventListener('click', () => {
+      this.settings.autosave = !this.settings.autosave;
+      this.persistSettings();
+      if (!this.settings.autosave) window.clearTimeout(this.autosaveTimer);
+      else this.scheduleAutosave();
+      this.toast(this.settings.autosave
+        ? 'Autosave on. Files with a location are saved two seconds after you stop typing.'
+        : 'Autosave off. Use Ctrl+S when you want to write to disk.');
+    });
     $('#setting-font-family').addEventListener('change', (event) => { this.settings.fontFamily = (event.target as HTMLSelectElement).value as Settings['fontFamily']; this.persistSettings(); });
     $('#setting-ruler').addEventListener('change', (event) => { this.settings.maxLineLength = Number((event.target as HTMLSelectElement).value); this.persistSettings(); });
     $('#setting-daily-folder').addEventListener('change', (event) => {
@@ -4241,9 +4483,6 @@ class WrytroveApp {
     }
     if (event.key === 'F3' && this.findOpen) { event.preventDefault(); event.shiftKey ? findPrevious(this.view) : findNext(this.view); return; }
     if (event.altKey && !mod && key === 'z') { event.preventDefault(); this.toggleWrap(); return; }
-    if (mod && !event.shiftKey && !event.altKey && (event.key === '\\' || event.code === 'Backslash')) {
-      event.preventDefault(); event.stopPropagation(); this.toggleSplit(); return;
-    }
     if (!mod || event.altKey) return;
     const resolution = resolveEditorShortcut(
       {

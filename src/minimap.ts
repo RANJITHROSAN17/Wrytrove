@@ -55,6 +55,19 @@ export function minimapAvailable(length: number, enabled: boolean): boolean {
   return enabled && length <= MAX_MINIMAP_CHARS;
 }
 
+/**
+ * Where the viewport marker goes: the top edge and height of the visible slice, as fractions of
+ * the document. `firstLine`/`lastLine` are the lines CodeMirror reports in `visibleRanges`, so the
+ * marker follows the scroll position rather than the caret — scrolling away from the caret must not
+ * leave a marker claiming you are still where the cursor is.
+ */
+export function viewportMarker(totalLines: number, firstLine: number, lastLine: number): { top: number; height: number } {
+  const total = Math.max(1, Math.floor(totalLines));
+  const first = Math.max(1, Math.min(total, Math.floor(firstLine)));
+  const last = Math.max(first, Math.min(total, Math.floor(lastLine)));
+  return { top: (first - 1) / total, height: Math.max(0.02, Math.min(1, (last - first + 1) / total)) };
+}
+
 /** Fraction of the document currently visible, as a height for the viewport marker. */
 export function viewportFraction(totalLines: number, visibleLines: number): number {
   if (totalLines <= 0) return 1;
