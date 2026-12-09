@@ -101,6 +101,21 @@ specs did not run), no Rust toolchain, no Windows machine, and no live Ollama/Ar
     strings from other layers fell through to "something failed". The predicate now walks the cause
     chain.
 
+### Client identity and text direction (follow-up pass)
+
+22. **The MCP handshake told servers it was version 0.6.0.** `clientInfo.version` was a literal
+    while the application reports 0.5.0. It now comes from the same build-time constant the About
+    box uses, so the two cannot drift again.
+23. **The handshake asserted a protocol version instead of negotiating one.** The client sent its
+    own version and kept it whatever the server answered. It now records the version the server
+    chose, accepts the older published versions it can actually speak, and fails loudly when a
+    server insists on a version this build does not implement — rather than continuing on a guess.
+24. **Selecting Arabic laid the entire English interface out right-to-left.** Only a few strings are
+    translated, so setting `dir="rtl"` on the document root reversed an English shell; the earlier
+    fix marked individual strings, but the root flip stayed. The root now stays LTR and the editor
+    pane no longer depends on an RTL ancestor that no longer occurs. The language toast says what
+    actually changes.
+
 ## What is still open (and why)
 
 - **Rust is uncompiled.** `mcp_stdio.rs`, the five `mcp_*` commands, the capability entries and the
@@ -115,6 +130,9 @@ specs did not run), no Rust toolchain, no Windows machine, and no live Ollama/Ar
   editable row would have been a lie that also broke `Ctrl+W`'s own default. Doing it properly means
   moving the built-in table into the configurable set and re-deriving the reserved-navigation list —
   a keyboard-model change that deserves its own tested change.
+- **Translation is still partial by design.** Menus, the command palette, the command table, the
+  move-plan and MCP panels are English only; the locale switch covers a handful of labels. Full
+  translation is a content project, not a code fix.
 - **No accessibility, contrast, screen-reader or Windows-scaling pass** was performed here; the
   repository's own docs already list those as release blockers.
 - **Autosave is still not automatic**: recovery drafts exist, but a save still requires an explicit
