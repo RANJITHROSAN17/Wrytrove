@@ -10,8 +10,9 @@
  * connect button that cannot work.
  */
 import { invoke } from '@tauri-apps/api/core';
-import { fetch as nativeFetch } from '@tauri-apps/plugin-http';
 import { HttpTransport, StdioTransport, type McpServerConfig, type McpSpawner, type McpTransport } from './mcp';
+import { parseMcpOrigin } from './mcp-http';
+import { postMcpFrame } from './mcp-http-transport';
 import { desktop } from './platform';
 
 /**
@@ -62,13 +63,38 @@ export function createMcpTransportFactory(): ((server: McpServerConfig) => McpTr
   if (!desktop) return null;
   return (server) => {
     if (server.kind === 'http') {
-      return new HttpTransport(server, (url, init) => nativeFetch(url, init));
+      // The request is made by Rust and the response arrives over IPC, because the webview cannot
+      // reach an arbitrary endpoint: tauri-plugin-http's capability scope and the CSP `connect-src`
+      // directive both refuse it. `postMcpFrame` splits the configured target into the origin the
+      // native side re-checks against the approval list and the path it may request.
+      //
+      // The `fetch`-shaped adapter below still exists because `HttpTransport` owns the framing,
+      // streaming and size bounds; only the transport call changed.
+      return new HttpTransport(server, async (_url, init) => {
+        const frame = typeof init.body === 'string' ? init.body : '';
+        const text = await postMcpFrame(server.target, frame);
+        // `HttpTransport` reads `content-type` to decide between JSON and SSE; the native command
+        // returns a complete body, so presenting it as JSON keeps one code path for both.
+        return new Response(text, { status: 200, headers: { 'content-type': 'application/json' } });
+      });
     }
     const spawner = createNativeSpawner();
     const env: Record<string, string> = {};
     for (const key of server.envKeys ?? []) env[key] = '';
     return new StdioTransport(spawner, server, env);
   };
+}
+
+/**
+ * The origin a configured HTTP server points at, normalised for display.
+ *
+ * Returns `null` for anything the parser refuses, so the panel can say "that address is not valid"
+ * rather than showing a half-parsed origin that would not be the thing actually contacted.
+ */
+export function describeHttpServerOrigin(server: McpServerConfig): string | null {
+  if (server.kind !== 'http') return null;
+  const parsed = parseMcpOrigin(server.target);
+  return parsed.ok ? parsed.facts.origin : null;
 }
 
 export interface McpDiagnostics {

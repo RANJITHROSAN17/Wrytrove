@@ -16,6 +16,16 @@ export const AUTOSAVE_DELAY_MS = 2_000;
  */
 export const AUTOSAVE_MAX_CHARS = 512 * 1_024;
 
+/**
+ * Why a background save would ask the user something.
+ *
+ * `saveDoc` is written for an explicit save: it confirms mixed line endings and offers a choice when
+ * the file changed underneath. A timer must never open either — a modal appearing while someone
+ * types steals their input, and the file-changed prompt is only honest when the document is in front
+ * of the reader. These cases are therefore skipped, not answered.
+ */
+export type AutosaveNeedsInput = 'file-changed-on-disk';
+
 export interface AutosaveDocState {
   /** Where the document would be written. `null` means it has never been saved anywhere. */
   readonly refKind: 'native' | 'browser' | 'download' | null;
@@ -24,6 +34,11 @@ export interface AutosaveDocState {
   /** A mixed-line-ending file needs the user to confirm normalization before it can be written. */
   readonly mixedLineEndings: boolean;
   readonly chars: number;
+  /**
+   * The tab already knows the file changed on disk (checked before the timer fires). Optional so
+   * callers that cannot know yet are not forced to guess.
+   */
+  readonly diskChanged?: boolean;
 }
 
 export type AutosaveSkipReason =
@@ -32,7 +47,8 @@ export type AutosaveSkipReason =
   | 'unsaved-buffer'
   | 'download-only'
   | 'mixed-line-endings'
-  | 'too-large';
+  | 'too-large'
+  | 'file-changed-on-disk';
 
 export interface AutosaveDecision {
   readonly save: boolean;
@@ -56,6 +72,9 @@ export function shouldAutosave(state: AutosaveDocState): AutosaveDecision {
   if (state.refKind === null) return skip('unsaved-buffer');
   if (state.refKind === 'download') return skip('download-only');
   if (state.mixedLineEndings) return skip('mixed-line-endings');
+  // A background save cannot answer "the file changed on disk — overwrite, save a copy, or cancel?".
+  // Skipping keeps the tab dirty and leaves that decision to an explicit save.
+  if (state.diskChanged) return skip('file-changed-on-disk');
   if (state.chars > AUTOSAVE_MAX_CHARS) return skip('too-large');
   return SAVE;
 }

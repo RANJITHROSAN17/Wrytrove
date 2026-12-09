@@ -8,6 +8,7 @@ mod access_revocation;
 mod file_identity;
 mod journal_key;
 mod large_file;
+mod mcp_http;
 mod mcp_stdio;
 mod save_transaction;
 
@@ -134,6 +135,60 @@ async fn mcp_stop(server_id: String) -> Result<bool, String> {
 
 /// Diagnostics for the MCP panel: how many servers run and what the last one wrote to stderr. Kept
 /// narrow on purpose — no arguments, no environment, no message bodies.
+/* MCP over HTTP. The rules live in `mcp_http.rs`; these are only the IPC edge. `mcp_http_request`
+   deliberately takes an origin and a path rather than a URL: the webview must name an address it
+   already got from `mcp_http_hosts`, never one it composed. */
+
+#[tauri::command]
+async fn mcp_http_hosts(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let dir = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mcp_http::load_approved(&dir))
+        .await
+        .map_err(|err| format!("MCP task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn mcp_http_approve(app: tauri::AppHandle, origin: String) -> Result<Vec<String>, String> {
+    let dir = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut hosts = mcp_http::load_approved(&dir)?;
+        if !mcp_http::is_approved(&hosts, &origin) {
+            if hosts.len() >= mcp_http::MAX_HOSTS {
+                return Err(format!("At most {} MCP addresses can be approved.", mcp_http::MAX_HOSTS));
+            }
+            mcp_http::validate_origin(&origin)?;
+            hosts.push(origin);
+            mcp_http::save_approved(&dir, &hosts)?;
+        }
+        Ok(hosts)
+    })
+    .await
+    .map_err(|err| format!("MCP task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn mcp_http_forget(app: tauri::AppHandle, origin: String) -> Result<Vec<String>, String> {
+    let dir = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let hosts = mcp_http::load_approved(&dir)?;
+        let remaining: Vec<String> = hosts.into_iter().filter(|entry| !mcp_http::is_approved(std::slice::from_ref(entry), &origin)).collect();
+        mcp_http::save_approved(&dir, &remaining)?;
+        Ok(remaining)
+    })
+    .await
+    .map_err(|err| format!("MCP task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn mcp_http_request(app: tauri::AppHandle, origin: String, path: String, frame: String) -> Result<String, String> {
+    let dir = data_dir(&app)?;
+    // The approval list is a small blocking read; the request itself is awaited, not blocked on.
+    let approved = tauri::async_runtime::spawn_blocking(move || mcp_http::load_approved(&dir))
+        .await
+        .map_err(|err| format!("MCP task failed: {err}"))??;
+    mcp_http::post(&approved, &origin, &path, &frame).await
+}
+
 #[tauri::command]
 async fn mcp_status(server_id: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -782,7 +837,7 @@ pub fn run() {
             collect_launch_files(app.handle(), std::env::args().collect(), &cwd);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![safe_write, take_launch_files, workspace_list_directory, workspace_read_file, workspace_file_version, large_file_inspect, large_file_range, workspace_create_entry, journal_key_load, access_revoke, access_restore, access_revoked_list, mcp_spawn, mcp_write, mcp_read_line, mcp_stop, mcp_status])
+        .invoke_handler(tauri::generate_handler![safe_write, take_launch_files, workspace_list_directory, workspace_read_file, workspace_file_version, large_file_inspect, large_file_range, workspace_create_entry, journal_key_load, access_revoke, access_restore, access_revoked_list, mcp_spawn, mcp_write, mcp_read_line, mcp_stop, mcp_status, mcp_http_hosts, mcp_http_approve, mcp_http_forget, mcp_http_request])
         .build(tauri::generate_context!())
         .expect("error while building Wrytrove")
         .run(|_, event| {

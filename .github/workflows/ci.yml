@@ -36,6 +36,12 @@ jobs:
       - name: Static security boundary audit
         run: npm run audit:static
 
+      # npm audit cannot see Cargo.lock, so a Rust advisory never reached this job. This resolves
+      # the RustSec database against the locked versions and fails on anything not deliberately
+      # recorded in scripts/rust-advisories.json.
+      - name: Rust dependency advisories
+        run: npm run audit:rust
+
       - name: VAL-05 study kit privacy and fixture guard
         run: npm run study:check
 

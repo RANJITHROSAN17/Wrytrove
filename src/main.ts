@@ -627,18 +627,21 @@ class WrytroveApp {
   private async runAutosave(): Promise<void> {
     const doc = this.active;
     if (!doc || !this.settings.autosave) return;
-    const decision = shouldAutosave({
+    const state = {
       refKind: doc.ref?.kind ?? null,
       dirty: this.dirty(doc),
       saving: doc.saving,
       mixedLineEndings: doc.mixedLineEndings,
       chars: doc.state.doc.length,
-    });
+      // The tab already noticed an external edit. saveDoc would answer that with a modal, which a
+      // timer must never do; leave the tab dirty and let the user's own save ask the question.
+      diskChanged: this.diskChecks.get(doc.id) === 'changed',
+    } as const;
+    const decision = shouldAutosave(state);
     if (!decision.save) {
       // Tell the user once, per document, that autosave is not going to cover this buffer — silence
       // here is what makes people lose work believing autosave had them covered.
-      if (autosaveNeedsDestination({ refKind: doc.ref?.kind ?? null, dirty: this.dirty(doc), saving: doc.saving, mixedLineEndings: doc.mixedLineEndings, chars: doc.state.doc.length })
-        && this.autosaveNoticeDoc !== doc.id) {
+      if (autosaveNeedsDestination(state) && this.autosaveNoticeDoc !== doc.id) {
         this.autosaveNoticeDoc = doc.id;
         this.toast('Autosave needs a location. Save this page once and it will be saved automatically after that.');
       }
@@ -2568,6 +2571,13 @@ class WrytroveApp {
   private renderKeybindingsSettings(): void {
     const list = $('#setting-keybindings-list');
     const status = $('#setting-keybindings-status');
+    // Rows are rebuilt from scratch on every save, which destroys the element the user is editing and
+    // drops focus to <body> — the next keystroke then goes nowhere. Capture the input and its caret
+    // *before* replacing the children; after that the element is detached and focus has already moved.
+    const active = document.activeElement;
+    const editing = active instanceof HTMLInputElement && list.contains(active)
+      ? { index: Array.from(list.querySelectorAll('input')).indexOf(active), caret: active.selectionEnd ?? active.value.length }
+      : null;
     list.replaceChildren();
     const entries = sanitizeKeybindings(this.settings.keybindings);
     this.settings.keybindings = entries;
@@ -2625,6 +2635,13 @@ class WrytroveApp {
     } else {
       status.textContent = 'No shortcut conflicts.';
       status.classList.remove('error');
+    }
+    if (editing) {
+      const restored = list.querySelectorAll('input')[editing.index];
+      if (restored) {
+        restored.focus();
+        restored.setSelectionRange(editing.caret, editing.caret);
+      }
     }
   }
 

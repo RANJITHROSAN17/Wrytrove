@@ -1,0 +1,37 @@
+{
+  "comment": [
+    "Crates whose RustSec advisory is informational (unmaintained/notice) and has no patch release.",
+    "Every entry is a deliberate decision, not a suppression of a known defect: each one must name",
+    "the advisory ID, why it cannot be fixed from this repository, and what the app actually does.",
+    "Anything not listed here fails scripts/check-rust-advisories.mjs, including any advisory that",
+    "does offer a patched version \u2014 that is a real upgrade someone should make.",
+    "A stale entry (one that no longer matches the lockfile) also fails, so this file cannot rot."
+  ],
+  "allowed": [
+    {
+      "id": "RUSTSEC-2025-0141",
+      "package": "bincode",
+      "reason": "Unmaintained upstream, no security defect and no replacement version. bincode reaches this lockfile only through Tauri's own dependency tree; Wrytrove does not use it directly."
+    },
+    {
+      "id": "RUSTSEC-2026-0543",
+      "package": "chrono",
+      "reason": "Unmaintained upstream. chrono is a transitive Tauri dependency; moving to jiff/time is a Tauri-side change, not something this repository can do without forking it."
+    },
+    {
+      "id": "RUSTSEC-2026-0370",
+      "package": "zvariant",
+      "reason": "Crate merged into zbus 6; no patch release exists. Reaches the Linux (GTK/D-Bus) tree only, so Windows builds do not link it."
+    },
+    {
+      "id": "RUSTSEC-2026-0371",
+      "package": "zbus_names",
+      "reason": "Crate merged into zbus 6; no patch release exists. Linux-only dependency tree."
+    },
+    {
+      "id": "RUSTSEC-2026-0372",
+      "package": "zvariant_derive",
+      "reason": "Crate merged into zbus 6; no patch release exists. Linux-only dependency tree."
+    }
+  ]
+}

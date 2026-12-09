@@ -22,6 +22,13 @@ fn main() {
         "mcp_read_line",
         "mcp_stop",
         "mcp_status",
+        // MCP over HTTP. `mcp_http_request` is the one command that makes an outbound request on the
+        // webview's behalf, so it takes an origin plus a path — never a URL — and re-checks that the
+        // origin is in the approved list before touching the network.
+        "mcp_http_hosts",
+        "mcp_http_approve",
+        "mcp_http_forget",
+        "mcp_http_request",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build the Tauri permission manifest");

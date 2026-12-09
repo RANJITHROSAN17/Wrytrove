@@ -133,13 +133,44 @@ for (const relative of sourcePaths) {
 // MCP HTTP transport lives behind the same native-fetch boundary as the AI providers; it has its
 // own URL allow-list problem, which is why the user supplies the URL explicitly and the request
 // carries `redirect: 'error'`.
-const allowedNetworkImportPaths = ['src/ai.ts', 'src/arena.ts', 'src/dictation.ts', 'src/mcp-transport.ts'];
+// `src/mcp-transport.ts` used to be here. HTTP MCP requests now go through the native
+// `mcp_http_request` command instead of the plugin: the capability scope and the CSP `connect-src`
+// directive are both static, so no in-webview fetch can reach an approved-but-unlisted endpoint.
+// The module is still the *only* place MCP I/O happens, and the audit checks it does not compose
+// its own URL (see the `webview composes an MCP HTTP URL` rule below).
+const allowedNetworkImportPaths = ['src/ai.ts', 'src/arena.ts', 'src/dictation.ts'];
 for (const path of networkImportPaths) {
   if (!allowedNetworkImportPaths.includes(path)) failures.push(`unexpected native HTTP import in ${path}`);
 }
 if (!allowedNetworkImportPaths.every((path) => networkImportPaths.includes(path))) {
   failures.push('expected AI/speech transport modules are missing their explicit HTTP boundary');
 }
+
+/* MCP over HTTP.
+ *
+ * This is the command that makes an outbound request the webview asked for, so the invariant that
+ * matters is the shape of its input: an origin plus a path, never a URL. If a `url` parameter ever
+ * appears here, the approved list stops being the thing that decides where a request goes, and the
+ * whole design in docs/MCP-HTTP-ALLOWLIST-DESIGN.md quietly means nothing. */
+const httpMcpPermissions = ['allow-mcp-http-hosts', 'allow-mcp-http-approve', 'allow-mcp-http-forget', 'allow-mcp-http-request'];
+for (const permission of httpMcpPermissions) {
+  if (!permissions.includes(permission)) failures.push(`capabilities: missing MCP HTTP permission ${permission}`);
+}
+const mcpHttp = (await text('src-tauri/src/mcp_http.rs')).split('#[cfg(test)]')[0];
+// The signature must take an origin and a path. A `url` parameter is the regression this guards.
+forbidMatch('MCP HTTP command takes a URL', mcpHttp, /fn\s+\w+\s*\([^)]*\burl\s*:\s*&?\s*str/u);
+forbidMatch('MCP HTTP follows redirects', mcpHttp, /Policy::(limited|default)/u);
+forbidMatch('MCP HTTP accepts a non-POST method', mcpHttp, /Method::(PUT|DELETE|PATCH)/u);
+// A request that is not checked against the approved list before it is sent is the whole bug.
+requireMatch('MCP HTTP approval check', mcpHttp, /if\s*!is_approved\(/u);
+requireMatch('MCP HTTP no-redirect policy', mcpHttp, /redirect::Policy::none\(\)/u);
+const libRs = await text('src-tauri/src/lib.rs');
+for (const command of ['mcp_http_hosts', 'mcp_http_approve', 'mcp_http_forget', 'mcp_http_request']) {
+  if (!libRs.includes(command)) failures.push(`lib.rs: MCP HTTP command ${command} is not registered`);
+}
+// The webview half must never build its own URL for this path either.
+const transport = await text('src/mcp-transport.ts');
+forbidMatch('webview composes an MCP HTTP URL', transport, /`\$\{origin\}/u);
 
 warnings.push('This is a static boundary audit, not a penetration test or Windows ACL/reparse-point race test.');
 warnings.push('The Ollama loopback capability does not prove that a cloud model is not selected by the local provider.');

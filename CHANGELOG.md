@@ -31,6 +31,21 @@
   instead of a stale literal, and the handshake negotiates the protocol version (accepting the older
   versions this build speaks) rather than asserting its own and hoping (`src/mcp.ts`).
 
+### HTTP MCP servers: a runtime allow-list
+
+- Add **Approved web addresses** (Settings → AI tools (MCP)) so an HTTP MCP server can be connected at
+  all: previously every permitted endpoint was a model, speech or search host, so the HTTP transport
+  could not reach any server and always ended in `failed to fetch` (`src/mcp-http.ts`,
+  `src-tauri/src/mcp_http.rs`, `src/mcp-http-transport.ts`, `src/workbench.ts`).
+- Requests now leave from Rust and return over IPC. The webview cannot reach an arbitrary endpoint —
+  the plugin capability scope and the CSP `connect-src` directive are both static — so the native
+  command takes an **origin and a path**, never a URL, and re-checks the approval list before sending.
+  Redirects are refused, bodies are bounded, and an unapproved address reports which address is
+  missing and where to add it.
+- The trade is documented in `docs/MCP-HTTP-ALLOWLIST-DESIGN.md`: a containment guarantee becomes a
+  consent guarantee, which is why the list is visible, shows whether an address reaches this computer
+  or the internet, and is removable in one click.
+
 ### Security, architecture & trust hardening
 
 - Add **Workspace trust** per folder root (`src/workbench.ts`, `src/tool-broker.ts`, sidebar badge & command palette) so newly opened roots start untrusted and external tool execution stays gated until explicitly trusted.
