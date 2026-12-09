@@ -172,7 +172,13 @@ specs did not run), no Rust toolchain, no Windows machine, and no live Ollama/Ar
     Linux GTK/D-Bus tree. `ring` looked like a sixth but the advisory's own `unaffected = [">= 0.17"]`
     covers the locked 0.17.14 — it was never vulnerable, and the checker refused to let it sit in the
     ignore list.
-36. **`npm run audit:rust` makes this repeatable.** It runs in CI next to `audit:static`, fails on
+36. **A hand-edited lockfile cannot see a resolution conflict.** The first attempt bumped `url`
+    alone, and the Windows build immediately failed: `url` 2.5.9 requires `form_urlencoded ^1.2.3`
+    while the lockfile pinned 1.2.2, and the two `serde_urlencoded` / `reqwest` requirements could
+    not both be satisfied. `form_urlencoded` was bumped to 1.2.3 with its index checksum and the
+    build went green. This is the honest limit of editing a lockfile without cargo: the advisory
+    arithmetic is checkable, the resolver is not, so the Windows job is the thing that proves it.
+37. **`npm run audit:rust` makes this repeatable.** It runs in CI next to `audit:static`, fails on
     any advisory with an available fix, and fails on a stale exemption. Seven tests drive the real
     script against fixture lockfiles and a synthetic advisory database, including a range syntax it
     does not understand (which fails rather than assuming safety).
