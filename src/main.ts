@@ -2571,15 +2571,16 @@ class WrytroveApp {
   private renderKeybindingsSettings(): void {
     const list = $('#setting-keybindings-list');
     const status = $('#setting-keybindings-status');
+    // Rows are rebuilt from scratch on every save, which destroys the element the user is editing and
+    // drops focus to <body> — the next keystroke then goes nowhere. Capture the input and its caret
+    // *before* replacing the children; after that the element is detached and focus has already moved.
+    const active = document.activeElement;
+    const editing = active instanceof HTMLInputElement && list.contains(active)
+      ? { index: Array.from(list.querySelectorAll('input')).indexOf(active), caret: active.selectionEnd ?? active.value.length }
+      : null;
     list.replaceChildren();
     const entries = sanitizeKeybindings(this.settings.keybindings);
     this.settings.keybindings = entries;
-    // Rows are rebuilt from scratch on every save, which destroys the element the user is editing and
-    // drops focus to <body> — the next keystroke then goes nowhere. Remember the input (and its caret)
-    // and put it back after the rebuild.
-    const editing = document.activeElement instanceof HTMLInputElement && list.contains(document.activeElement)
-      ? { index: Array.from(list.querySelectorAll('input')).indexOf(document.activeElement), caret: document.activeElement.value.length }
-      : null;
     const conflicts = detectKeybindingConflicts(entries);
     const reserved = detectReservedNavigationConflicts(entries);
     for (const entry of entries) {
