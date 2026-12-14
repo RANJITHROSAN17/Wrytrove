@@ -41,7 +41,7 @@
     "@codemirror/language-data": "^6.5.0",
     "@codemirror/search": "^6.7.3",
     "@codemirror/state": "^6.5.0",
-    "@codemirror/view": "^6.44.2",
+    "@codemirror/view": "^6.44.3",
     "@lezer/highlight": "^1.2.1",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
@@ -52,14 +52,14 @@
     "markdown-it": "^14.3.3"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.2",
+    "@playwright/test": "^1.66.0",
     "@tauri-apps/cli": "^2.13.0",
     "@types/markdown-it": "^14.2.0",
-    "@types/node": "^26.6.11",
-    "fake-indexeddb": "^6.2.8",
+    "@types/node": "^26.6.12",
+    "fake-indexeddb": "^6.2.9",
     "tsx": "^4.23.15",
     "typescript": "~5.9.3",
-    "vite": "^8.4.1",
+    "vite": "^8.4.2",
     "vitest": "^5.1.2"
   }
 }
