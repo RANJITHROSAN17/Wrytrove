@@ -49,17 +49,17 @@
     "@tauri-apps/plugin-http": "^2.10.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "diff": "^9.0.0",
-    "markdown-it": "^14.3.3"
+    "markdown-it": "^14.3.4"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.0",
-    "@tauri-apps/cli": "^2.13.0",
+    "@playwright/test": "^1.66.1",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/markdown-it": "^14.2.0",
     "@types/node": "^26.6.12",
     "fake-indexeddb": "^6.2.9",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "~5.9.3",
-    "vite": "^8.4.2",
+    "vite": "^8.4.4",
     "vitest": "^5.1.2"
   }
 }
