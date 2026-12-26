@@ -15,6 +15,8 @@ describe('tab management and compare helpers', () => {
     expect(tabsToCloseOthers(docs, 'b').map((d) => d.id)).toEqual(['a', 'c', 'd']);
     expect(tabsToCloseRight(docs, 'b').map((d) => d.id)).toEqual(['c', 'd']);
     expect(tabsToCloseRight(docs, 'd')).toEqual([]);
+    expect(tabsToCloseOthers(docs, 'missing')).toEqual([]);
+    expect(tabsToCloseOthers([], 'missing')).toEqual([]);
   });
 
   it('builds compare sources for open tabs and saved baselines and summarizes diffs', () => {

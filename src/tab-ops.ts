@@ -19,6 +19,7 @@ export function moveTabStep<T extends { id: string }>(docs: readonly T[], id: st
 }
 
 export function tabsToCloseOthers<T extends { id: string }>(docs: readonly T[], keepId: string): T[] {
+  if (!docs.some((item) => item.id === keepId)) return [];
   return docs.filter((item) => item.id !== keepId);
 }
 
