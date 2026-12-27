@@ -138,6 +138,15 @@ jobs:
           npm run build -- --manifest
           npm run benchmark:large-editor 2>&1 | tee large-editor-output.txt
 
+      - name: Upload large-file benchmark output
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: large-editor-benchmark
+          path: large-editor-output.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
       - name: Report large-file benchmark failures as annotations
         if: ${{ failure() }}
         run: |
