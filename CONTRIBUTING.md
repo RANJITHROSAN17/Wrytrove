@@ -8,7 +8,7 @@ MSVC Build Tools or WebView2 to make a meaningful contribution.
 
 ```bash
 npm ci
-npm test          # the vitest suite (53 files) plus the VAL-02 node fixture test; no Windows needed
+npm test          # the Vitest suite and VAL-02 Node fixture test; no Windows needed
 npm run build     # typecheck + bundle
 ```
 
