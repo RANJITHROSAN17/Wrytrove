@@ -19,6 +19,13 @@ const lineEndings = new Set<LineEnding>(['LF', 'CRLF', 'CR']);
 export interface JournalManifest {
   version: typeof JOURNAL_VERSION;
   docId: string;
+  /**
+   * Batch 2: the tab this entry is the "live edits" companion for, when this entry is one.
+   * A tab awaiting draft review can receive fresh edits; those edits are journaled under a
+   * separate companion id so neither version can overwrite the other in the journal.
+   * Absent (or null) on entries written before companion drafts existed.
+   */
+  companionFor?: string | null;
   /** Opaque token derived by the caller; raw paths are not stored in the index. */
   pathToken: string | null;
   /** Disk hash when the draft was captured, or null for an unsaved new document. */
@@ -43,6 +50,8 @@ export interface JournalChunk {
 
 export interface DraftInput {
   docId: string;
+  /** Batch 2: base tab id when this draft is a live-edits companion entry. See JournalManifest. */
+  companionFor?: string | null;
   pathToken: string | null;
   baseHash: string | null;
   sequence: number;
@@ -54,6 +63,39 @@ export interface DraftInput {
 }
 
 const encoder = new TextEncoder();
+
+/**
+ * Batch 2: journal id for the live-edits companion of a tab. Fresh edits made on a tab whose
+ * recovered draft is held for review are stored under this id, never under the tab's own id,
+ * so an abrupt kill cannot collapse the two independently-edited versions into one entry.
+ * The association is also persisted in the manifest (`companionFor`); this id derivation is
+ * what lets the next session find and continue the same companion entry deterministically.
+ */
+export const LIVE_DRAFT_SUFFIX = '~live';
+
+/** Deterministic companion id for a tab id. Idempotent for ids that already carry the suffix. */
+export function liveDraftDocId(docId: string): string {
+  if (!docId || docId.length > 200) throw new Error('Live draft needs a document id of 1 to 200 characters.');
+  if (docId.endsWith(LIVE_DRAFT_SUFFIX)) return docId;
+  const plain = `${docId}${LIVE_DRAFT_SUFFIX}`;
+  if (plain.length <= 200) return plain;
+  // Very long ids: keep the entry inside the 200-char id limit with a stable short hash of the
+  // full id. The manifest's `companionFor` carries the exact association in this case.
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < docId.length; i += 1) {
+    hash ^= docId.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  const hex = hash.toString(16).padStart(8, '0');
+  return `${docId.slice(0, 200 - LIVE_DRAFT_SUFFIX.length - 9)}~${hex}${LIVE_DRAFT_SUFFIX}`;
+}
+
+/** Base tab id encoded by a companion id, or null when `docId` is not a companion id. */
+export function liveBaseDocId(docId: string): string | null {
+  if (!docId.endsWith(LIVE_DRAFT_SUFFIX)) return null;
+  const base = docId.slice(0, -LIVE_DRAFT_SUFFIX.length);
+  return base.length > 0 ? base : null;
+}
 
 /** Split text into chunks without cutting a UTF-16 surrogate pair across a boundary. */
 export function chunkText(text: string, size = CHUNK_CHARS): string[] {
@@ -87,6 +129,7 @@ export async function buildJournalEntry(input: DraftInput): Promise<{ manifest: 
   const manifest: JournalManifest = {
     version: JOURNAL_VERSION,
     docId: input.docId,
+    ...(input.companionFor ? { companionFor: input.companionFor } : {}),
     pathToken: input.pathToken,
     baseHash: input.baseHash,
     sequence: input.sequence,
@@ -120,6 +163,7 @@ export async function assembleJournalEntry(manifest: JournalManifest, chunks: Jo
     docId: manifest.docId, pathToken: manifest.pathToken, baseHash: manifest.baseHash,
     sequence: manifest.sequence, timestamp: manifest.timestamp, encoding: manifest.encoding,
     lineEnding: manifest.lineEnding, cursor: manifest.cursor, text,
+    ...(manifest.companionFor ? { companionFor: manifest.companionFor } : {}),
   };
 }
 
@@ -128,6 +172,8 @@ export function isValidManifest(value: unknown): value is JournalManifest {
   const m = value as Partial<JournalManifest>;
   return m.version === JOURNAL_VERSION
     && typeof m.docId === 'string' && m.docId.length > 0 && m.docId.length <= 200
+    && (m.companionFor === undefined || m.companionFor === null
+      || (typeof m.companionFor === 'string' && m.companionFor.length > 0 && m.companionFor.length <= 200 && m.companionFor !== m.docId))
     && (m.pathToken === null || (typeof m.pathToken === 'string' && m.pathToken.length <= 200))
     && (m.baseHash === null || typeof m.baseHash === 'string')
     && Number.isSafeInteger(m.sequence) && (m.sequence as number) >= 0
@@ -142,6 +188,10 @@ export function isValidManifest(value: unknown): value is JournalManifest {
 
 function validateInput(input: DraftInput): void {
   if (!input.docId || input.docId.length > 200) throw new Error('Draft needs a document id of 1 to 200 characters.');
+  if (input.companionFor !== undefined && input.companionFor !== null
+    && (typeof input.companionFor !== 'string' || !input.companionFor || input.companionFor.length > 200 || input.companionFor === input.docId)) {
+    throw new Error('Companion draft must name a different document id of 1 to 200 characters.');
+  }
   if (!Number.isSafeInteger(input.sequence) || input.sequence < 0) throw new Error('Draft sequence must be a non-negative integer.');
   if (!encodings.has(input.encoding) || !lineEndings.has(input.lineEnding)) throw new Error('Draft has an unknown encoding or line ending.');
   if (!Number.isSafeInteger(input.cursor) || input.cursor < 0 || input.cursor > input.text.length) throw new Error('Draft cursor is outside the text.');
@@ -175,6 +225,16 @@ export interface JournalRecordSummary {
   sequence: number;
   timestamp: number;
   byteLength: number;
+  /**
+   * Batch 2: set by `pinNewestComplete`. A pinned entry is never collected, even when a newer
+   * structurally incomplete entry exists, so garbage collection cannot delete the last complete
+   * draft that a partial newer write would otherwise shadow.
+   */
+  pinned?: boolean;
+  /** Declared chunk count when known without decryption (null for sealed entries). */
+  chunkCount?: number | null;
+  /** Chunk rows actually present for this entry, when the caller scanned the chunk store. */
+  presentChunks?: number | null;
 }
 
 export interface RetentionLimits {
@@ -183,14 +243,78 @@ export interface RetentionLimits {
 }
 
 /**
+ * Protection rule shared by garbage collection and quota eviction. An explicitly pinned entry
+ * (see `pinNewestComplete`) is protected. When a document has no pinned entry, its newest entry
+ * is protected instead, which preserves the pre-Batch-2 behaviour for callers that do not pin.
+ */
+function protectedPredicate(records: JournalRecordSummary[]): (r: JournalRecordSummary) => boolean {
+  const newestByDoc = new Map<string, number>();
+  const pinnedDocs = new Set<string>();
+  for (const r of records) {
+    newestByDoc.set(r.docId, Math.max(newestByDoc.get(r.docId) ?? -1, r.sequence));
+    if (r.pinned) pinnedDocs.add(r.docId);
+  }
+  return (r) => r.pinned === true || (!pinnedDocs.has(r.docId) && newestByDoc.get(r.docId) === r.sequence);
+}
+
+/**
+ * Batch 2: mark the entry that must survive collection for each document. Normally that is the
+ * newest entry, but when the newest entry is structurally incomplete (fewer chunk rows than its
+ * manifest declares — the shape an interrupted write can leave behind), the newest structurally
+ * complete entry is pinned instead and the incomplete entry becomes collectable. Sealed entries
+ * declare no chunk count in clear, so they are treated as complete: they are never evicted on a
+ * guess. Returns copies; the input records are not mutated.
+ */
+export function pinNewestComplete(records: JournalRecordSummary[]): JournalRecordSummary[] {
+  const byDoc = new Map<string, JournalRecordSummary[]>();
+  for (const r of records) byDoc.set(r.docId, [...(byDoc.get(r.docId) ?? []), r]);
+  const structurallyComplete = (r: JournalRecordSummary): boolean =>
+    r.chunkCount == null || r.presentChunks == null || r.presentChunks >= r.chunkCount;
+  const pinnedSequence = new Map<string, number>();
+  for (const [docId, entries] of byDoc) {
+    const newestFirst = [...entries].sort((a, b) => b.sequence - a.sequence);
+    const chosen = structurallyComplete(newestFirst[0]) ? newestFirst[0] : newestFirst.find(structurallyComplete);
+    if (chosen) pinnedSequence.set(docId, chosen.sequence);
+  }
+  return records.map((r) => {
+    const copy = { ...r };
+    if (pinnedSequence.get(r.docId) === r.sequence) copy.pinned = true;
+    else delete copy.pinned;
+    return copy;
+  });
+}
+
+/**
+ * Batch 2: oldest-first entries to evict so a new draft of `incomingBytes` can be committed
+ * after a quota failure. Protected entries (the pinned/newest entry of every document, including
+ * the previous complete draft of the document being written) are never evicted; eviction stops
+ * as soon as at least `incomingBytes` would be freed, or when nothing reclaimable remains.
+ * Pass `Infinity` to reclaim everything reclaimable.
+ */
+export function planQuotaEviction(records: JournalRecordSummary[], incomingBytes: number): JournalRecordSummary[] {
+  if (!Number.isFinite(incomingBytes) && incomingBytes !== Infinity) throw new Error('Incoming draft size must be a non-negative number.');
+  if (incomingBytes < 0) throw new Error('Incoming draft size must be a non-negative number.');
+  const isProtected = protectedPredicate(records);
+  const candidates = records
+    .filter((r) => !isProtected(r))
+    .sort((a, b) => a.timestamp - b.timestamp || a.sequence - b.sequence || a.docId.localeCompare(b.docId));
+  const evictions: JournalRecordSummary[] = [];
+  let freed = 0;
+  for (const r of candidates) {
+    if (freed >= incomingBytes) break;
+    freed += r.byteLength;
+    evictions.push(r);
+  }
+  return evictions;
+}
+
+/**
  * Decide which complete entries to delete. The newest complete entry of every document is
  * always kept, even when caps are exceeded, so a cap can never remove the current draft.
  * Older entries are dropped oldest-first until the caps hold.
  */
 export function planGarbageCollection(records: JournalRecordSummary[], limits: RetentionLimits = { perDocumentBytes: MAX_DOCUMENT_DRAFT_BYTES, totalBytes: MAX_JOURNAL_TOTAL_BYTES }): JournalRecordSummary[] {
-  const newestByDoc = new Map<string, number>();
-  for (const r of records) newestByDoc.set(r.docId, Math.max(newestByDoc.get(r.docId) ?? -1, r.sequence));
-  const isProtected = (r: JournalRecordSummary) => newestByDoc.get(r.docId) === r.sequence;
+  const isProtected = protectedPredicate(records);
   const deletions: JournalRecordSummary[] = [];
   const removed = new Set<JournalRecordSummary>();
 

@@ -1,7 +1,8 @@
 import 'fake-indexeddb/auto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildJournalEntry, CHUNK_CHARS, type DraftInput } from '../src/recovery-journal';
-import { clearAllDrafts, commitDraft, deleteDraftsFor, JOURNAL_DB, readRecoveryDrafts, updateDraftCursor } from '../src/recovery-journal-store';
+import { buildJournalEntry, CHUNK_CHARS, liveDraftDocId, type DraftInput } from '../src/recovery-journal';
+import { clearAllDrafts, commitDraft, deleteDraftAt, deleteDraftsFor, JOURNAL_DB, readRecoveryDrafts, updateDraftCursor } from '../src/recovery-journal-store';
+import { groupRecoveryDrafts, planHeldRestore } from '../src/recovery-review';
 import { generateJournalKey, type JournalKeyRing } from '../src/recovery-crypto';
 
 const draft = (docId: string, sequence: number, text: string): DraftInput => ({
@@ -241,5 +242,164 @@ describe('draft journal store', () => {
     expect(await rawRows('manifests', 'clear-a')).toHaveLength(0);
     expect(await rawRows('manifests', 'clear-b')).toHaveLength(0);
     expect((await readRecoveryDrafts()).drafts.some((d) => d.docId.startsWith('clear-'))).toBe(false);
+  });
+
+  describe('independent held/live versions (Batch 2)', () => {
+    it('keeps a held draft and its live companion readable side by side across repeated restarts', async () => {
+      const base = 'batch2-restart';
+      const liveId = liveDraftDocId(base);
+      await commitDraft({ ...draft(base, 1, 'held draft text'), baseHash: 'a'.repeat(64) });
+      await commitDraft({ ...draft(liveId, 2, 'live edits v1'), companionFor: base, baseHash: 'a'.repeat(64) });
+
+      // First simulated restart: both versions survive, grouped by tab, live edits win the tab.
+      let grouped = groupRecoveryDrafts((await readRecoveryDrafts()).drafts);
+      expect(grouped.heldByDoc.get(base)).toMatchObject({ sequence: 1, text: 'held draft text' });
+      expect(grouped.liveByDoc.get(base)).toMatchObject({ sequence: 2, text: 'live edits v1', companionFor: base });
+      expect(planHeldRestore({ hasHeld: true, hasLive: true, snapshotHasUnsavedEdits: false, relation: 'draft-newer' }))
+        .toBe('review-held-live');
+
+      // Second session: more edits continue the same companion entry; the held draft is untouched.
+      await commitDraft({ ...draft(liveId, 3, 'live edits v2'), companionFor: base, baseHash: 'a'.repeat(64) });
+      grouped = groupRecoveryDrafts((await readRecoveryDrafts()).drafts);
+      expect(grouped.heldByDoc.get(base)?.text).toBe('held draft text');
+      expect(grouped.liveByDoc.get(base)).toMatchObject({ sequence: 3, text: 'live edits v2' });
+
+      // Resolution (keep file version + live edits): live text lands under the tab's own id,
+      // then the held sequence and the companion entry are removed exactly.
+      await commitDraft(draft(base, 4, 'live edits v2'));
+      await deleteDraftAt(base, 1);
+      await deleteDraftsFor(liveId);
+      grouped = groupRecoveryDrafts((await readRecoveryDrafts()).drafts);
+      expect(grouped.heldByDoc.get(base)).toMatchObject({ sequence: 4, text: 'live edits v2' });
+      expect(grouped.liveByDoc.has(base)).toBe(false);
+    });
+
+    it('deletes exactly one entry and leaves the rest of the timeline readable', async () => {
+      const id = 'batch2-exact';
+      await commitDraft(draft(id, 1, 'first'));
+      await commitDraft(draft(id, 2, 'second'));
+      await deleteDraftAt(id, 2);
+      expect(await rowsFor('manifests', id)).toBe(1);
+      expect((await readRecoveryDrafts()).drafts.find((d) => d.docId === id)).toMatchObject({ sequence: 1, text: 'first' });
+      await expect(deleteDraftAt(id, -1)).rejects.toThrow(/sequence/);
+      await expect(deleteDraftAt('', 1)).rejects.toThrow(/document id/);
+    });
+
+    it('seals companion drafts with the association intact and locks both versions without a key', async () => {
+      const ring = await ringOf('k1', ['k1']);
+      const base = 'batch2-sealed';
+      const liveId = liveDraftDocId(base);
+      await commitDraft(draft(base, 1, 'sealed held'), ring);
+      await commitDraft({ ...draft(liveId, 2, 'sealed live'), companionFor: base }, ring);
+
+      const locked = await readRecoveryDrafts(null);
+      expect(locked.locked).toContain(base);
+      expect(locked.locked).toContain(liveId);
+      expect(locked.drafts.some((d) => d.docId === base || d.docId === liveId)).toBe(false);
+
+      const grouped = groupRecoveryDrafts((await readRecoveryDrafts(ring)).drafts);
+      expect(grouped.heldByDoc.get(base)?.text).toBe('sealed held');
+      expect(grouped.liveByDoc.get(base)).toMatchObject({ text: 'sealed live', companionFor: base });
+    });
+  });
+
+  describe('interrupted writes and storage exhaustion (Batch 2)', () => {
+    it('a non-quota interruption mid-commit closes the transaction with nothing committed', async () => {
+      const id = 'batch2-interrupt';
+      await commitDraft(draft(id, 1, 'complete before crash'));
+      const originalPut = IDBObjectStore.prototype.put;
+      vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value: unknown, key?: IDBValidKey) {
+        if (value && typeof value === 'object' && 'docId' in value
+          && (value as { docId: string }).docId === id
+          && 'index' in value && (value as { index: number }).index === 1) {
+          throw new Error('simulated crash mid-write');
+        }
+        return originalPut.call(this, value as never, key);
+      });
+      const result = await commitDraft(draft(id, 2, 'x'.repeat(CHUNK_CHARS + 5)));
+      vi.restoreAllMocks();
+      expect(result).toMatchObject({ saved: false, quotaExceeded: false, lastCompleteSequence: 1 });
+      expect(await rowsFor('manifests', id)).toBe(1);
+      expect(await rowsFor('journal', id)).toBe(1);
+      expect((await readRecoveryDrafts()).drafts.find((d) => d.docId === id)?.text).toBe('complete before crash');
+    });
+
+    it('sweeps orphan chunks that have no manifest', async () => {
+      const orphan = 'batch2-orphan';
+      await new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open(JOURNAL_DB, 1);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction('journal', 'readwrite');
+          tx.objectStore('journal').put({ docId: orphan, sequence: 9, index: 0, data: 'debris' });
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onerror = () => reject(tx.error);
+        };
+        open.onerror = () => reject(open.error);
+      });
+      expect(await rowsFor('journal', orphan)).toBe(1);
+      // The next successful commit runs collection, which sweeps the debris.
+      await commitDraft(draft('batch2-sweeper', 1, 'trigger collection'));
+      expect(await rowsFor('journal', orphan)).toBe(0);
+      expect((await readRecoveryDrafts()).drafts.some((d) => d.docId === orphan)).toBe(false);
+    });
+
+    it('evicts reclaimable timeline entries and retries after a quota failure', async () => {
+      const victim = 'batch2-quota-victim';
+      const target = 'batch2-quota-target';
+      await commitDraft(draft(victim, 1, 'v'.repeat(5000)));
+      await commitDraft(draft(victim, 2, 'victim newest'));
+      const originalPut = IDBObjectStore.prototype.put;
+      let attempts = 0;
+      vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value: unknown, key?: IDBValidKey) {
+        if (value && typeof value === 'object' && 'docId' in value && (value as { docId: string }).docId === target
+          && 'index' in value) {
+          attempts += 1;
+          if (attempts === 1) throw new DOMException('Storage full', 'QuotaExceededError');
+        }
+        return originalPut.call(this, value as never, key);
+      });
+      const result = await commitDraft(draft(target, 1, 'target text'));
+      vi.restoreAllMocks();
+      expect(result).toMatchObject({ saved: true, quotaExceeded: false, lastCompleteSequence: 1 });
+      expect(attempts).toBe(2);
+      // The victim's older timeline entry was reclaimed; its newest draft is intact and readable.
+      expect(await rowsFor('manifests', victim)).toBe(1);
+      const { drafts } = await readRecoveryDrafts();
+      expect(drafts.find((d) => d.docId === victim)?.text).toBe('victim newest');
+      expect(drafts.find((d) => d.docId === target)?.text).toBe('target text');
+    });
+
+    it('quota eviction removes an interrupted partial entry before the last complete draft', async () => {
+      const id = 'batch2-partial-pin';
+      await commitDraft(draft(id, 1, 'complete fallback'));
+      const { manifest } = await buildJournalEntry({ ...draft(id, 2, 'p'.repeat(5000)), timestamp: 5000 });
+      await new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open(JOURNAL_DB, 1);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction('manifests', 'readwrite');
+          tx.objectStore('manifests').put(manifest);
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onerror = () => reject(tx.error);
+        };
+        open.onerror = () => reject(open.error);
+      });
+      const target = 'batch2-pinned-target';
+      const originalPut = IDBObjectStore.prototype.put;
+      let attempts = 0;
+      vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value: unknown, key?: IDBValidKey) {
+        if (value && typeof value === 'object' && 'docId' in value && (value as { docId: string }).docId === target) {
+          attempts += 1;
+          if (attempts === 1) throw new DOMException('Storage full', 'QuotaExceededError');
+        }
+        return originalPut.call(this, value as never, key);
+      });
+      expect(await commitDraft(draft(target, 1, 'needs room'))).toMatchObject({ saved: true });
+      vi.restoreAllMocks();
+      // The partial manifest was reclaimed; the complete fallback survived and still reads back.
+      expect(await rowsFor('manifests', id)).toBe(1);
+      expect((await readRecoveryDrafts()).drafts.find((d) => d.docId === id)?.text).toBe('complete fallback');
+    });
   });
 });
