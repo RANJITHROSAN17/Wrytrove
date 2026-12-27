@@ -111,25 +111,25 @@ function assertNoPageErrors(errors) {
   if (errors.length) throw new Error(`Page error during scenario: ${errors[0]}`);
 }
 
-/** Open the find panel and time query entry to the first match highlight. */
+/** Open the app find panel and time query entry to the match count updating. */
 async function measureFind(page, needle) {
   await page.keyboard.press('Control+f');
-  await page.waitForSelector('.cm-search input[name="search"]', { timeout: 10_000 });
+  await page.waitForSelector('#find-input', { timeout: 10_000 });
   return page.evaluate((value) => new Promise((resolve, reject) => {
-    const searchInput = /** @type {HTMLInputElement | null} */ (document.querySelector('.cm-search input[name="search"]'));
-    const editor = document.querySelector('#editor');
-    if (!searchInput || !editor) { reject(new Error('Search panel or editor not found.')); return; }
+    const input = /** @type {HTMLInputElement | null} */ (document.querySelector('#find-input'));
+    const count = document.querySelector('#find-count');
+    if (!input || !count) { reject(new Error('Find panel elements not found.')); return; }
     const start = performance.now();
-    const observer = new MutationObserver(() => {
-      if (!document.querySelector('#editor .cm-searchMatch')) return;
-      observer.disconnect();
-      resolve(performance.now() - start);
-    });
-    observer.observe(editor, { subtree: true, childList: true });
-    searchInput.focus();
-    searchInput.value = value;
-    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
-    setTimeout(() => reject(new Error('No search match highlight appeared.')), 15_000);
+    const done = () => {
+      const text = count.textContent ?? '';
+      if (text && text !== '0') { observer.disconnect(); resolve(performance.now() - start); }
+    };
+    const observer = new MutationObserver(done);
+    observer.observe(count, { childList: true, characterData: true, subtree: true });
+    input.focus();
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    setTimeout(() => reject(new Error('Find match count never updated.')), 15_000);
   }), needle);
 }
 
