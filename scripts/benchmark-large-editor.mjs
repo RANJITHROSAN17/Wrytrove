@@ -17,17 +17,17 @@ import { preview } from 'vite';
 import { platform, arch } from 'node:os';
 
 const NEEDLE = 'WRYTROVE_NEEDLE_TAIL';
-const manyLinesText = `${Array.from({ length: 120_000 }, (_, i) => `line ${i} wrytrove benchmark filler text`).join('\n')}\n${TAIL_MARKER}\n`;
+const TAIL_MARKER = 'TAIL-MARKER-42';
+const manyLinesText = `${Array.from({ length: 120_000 }, (_, i) => `line ${i} wrytrove benchmark filler text`).join('\n')}\n${NEEDLE}\n`;
 const longLineText = `${'a'.repeat(1_000_000)}${NEEDLE}\n`;
 const multilingualLines = [
   '中文测试行：这是性能基准文本，包含全角标点。',
-  'Emoji 🌱🚀🌍 and symbols ✓ — measuring text entry.',
-  'Combining marks: ééé ààà ôôô (decomposed sequences).',
-  'Arabic: مرحبا بالعالم، هذا نص اختبار أداء.',
-  'Mixed 行 with English words and ünïcödé characters.',
+  'Emoji \U0001f331\U0001f680\U0001f30d and symbols \u2713 \u2014 measuring text entry.',
+  'Combining marks: \u0065\u0301\u0065\u0301\u0065\u0301 \u0061\u0300\u0061\u0300\u0061\u0300 \u006f\u0302\u006f\u0302\u006f\u0302 (decomposed sequences).',
+  'Arabic: \u0645\u0631\u062d\u0628\u0627 \u0628\u0627\u0644\u0639\u0627\u0644\u0645\u060c \u0647\u0640\u0640\u0627 \u0646\u0635 \u0627\u062e\u062a\u0628\u0627\u0631 \u0623\u062f\u0627\u0621.',
+  'Mixed \u884c with English words and \u00fcn\u00efc\u00f6d\u00e9 characters.',
 ];
-const TAIL_MARKER = 'TAIL-MARKER-42';
-const multilingualText = `${Array.from({ length: 4_000 }, (_, i) => `${multilingualLines[i % multilingualLines.length]} ${i}`).join('\n')}\n${NEEDLE}\n`;
+const multilingualText = `${Array.from({ length: 4_000 }, (_, i) => `${multilingualLines[i % multilingualLines.length]} ${i}`).join('\n')}\n${TAIL_MARKER}\n`;
 
 const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? null;
 const round1 = (value) => (value === null ? null : Math.round(value * 10) / 10);
