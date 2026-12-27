@@ -1,10 +1,12 @@
 {
   "comment": [
-    "Crates whose RustSec advisory is informational (unmaintained/notice) and has no patch release.",
+    "Crates whose RustSec advisory is informational (unmaintained/notice) with no patch release, or",
+    "whose only patched release cannot be applied from this repository (for example a",
+    "semver-incompatible major inside Tauri's own dependency tree).",
     "Every entry is a deliberate decision, not a suppression of a known defect: each one must name",
     "the advisory ID, why it cannot be fixed from this repository, and what the app actually does.",
     "Anything not listed here fails scripts/check-rust-advisories.mjs, including any advisory that",
-    "does offer a patched version \u2014 that is a real upgrade someone should make.",
+    "offers a patched version this repository can reach \u2014 that is a real upgrade someone should make.",
     "A stale entry (one that no longer matches the lockfile) also fails, so this file cannot rot."
   ],
   "allowed": [
@@ -29,9 +31,9 @@
       "reason": "Crate merged into zbus 6; no patch release exists. Linux-only dependency tree."
     },
     {
-      "id": "RUSTSEC-0000-0000",
+      "id": "RUSTSEC-2026-0724",
       "package": "zbus",
-      "reason": "Local D-Bus denial of service (unknown header field stalls the connection) fixed only in zbus 6.9.0, a semver-incompatible major release. zbus reaches this lockfile through tauri-plugin-opener and tauri-plugin-single-instance, so moving to zbus 6 is a Tauri-side change this repository cannot make without forking it. Wrytrove is a Windows editor: the Linux D-Bus tree is exercised only by CI and no Wrytrove code listens on the bus. The ID is the RustSec placeholder used while an official number is pending (advisory dated 2026-12-26); when it is renamed, this entry goes stale and must be updated to the real RUSTSEC ID."
+      "reason": "Local D-Bus denial of service (unknown header field stalls the connection) fixed only in zbus 6.9.0, a semver-incompatible major release. zbus reaches this lockfile through tauri-plugin-opener and tauri-plugin-single-instance, so moving to zbus 6 is a Tauri-side change this repository cannot make without forking it. Wrytrove is a Windows editor: the Linux D-Bus tree is exercised only by CI and no Wrytrove code listens on the bus. Renamed from the RustSec placeholder RUSTSEC-0000-0000 when the official ID was assigned (advisory dated 2026-12-26)."
     }
   ]
 }
