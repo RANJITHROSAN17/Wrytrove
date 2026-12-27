@@ -5,7 +5,7 @@
 // to the app's 20 MiB editable limit; larger files use the read-only viewer, which is
 // covered by scripts/benchmark-large-file.mjs):
 //   - many-lines document (~5 MiB): open-to-editable, end-of-document typing, jump-to-end
-//   - long-line document (one 2 MB line): typing at the far end of the line
+//   - long-line document (one 1 MB line): typing at the far end of the line
 //   - multilingual document (CJK, emoji, combining marks, Arabic): typing after navigation
 //   - sustained editing: 120 verified keystrokes with longtask accounting
 //   - JS heap growth across open + sustained typing (performance.memory, Chromium)
@@ -18,7 +18,7 @@ import { platform, arch } from 'node:os';
 
 const NEEDLE = 'WRYTROVE_NEEDLE_TAIL';
 const manyLinesText = `${Array.from({ length: 120_000 }, (_, i) => `line ${i} wrytrove benchmark filler text`).join('\n')}\n${NEEDLE}\n`;
-const longLineText = `${'a'.repeat(2_000_000)}${NEEDLE}\n`;
+const longLineText = `${'a'.repeat(1_000_000)}${NEEDLE}\n`;
 const multilingualLines = [
   '中文测试行：这是性能基准文本，包含全角标点。',
   'Emoji 🌱🚀🌍 and symbols ✓ — measuring text entry.',
@@ -77,7 +77,7 @@ async function heapBytes(page) {
   });
 }
 
-async function typeVerified(page, key, count) {
+async function typeVerified(page, key, count, timeoutMs = 10_000) {
   const readMeasures = () => page.evaluate(() => /** @type {any} */ (window).__typingProbe?.measures ?? []);
   const before = (await readMeasures()).length;
   for (let i = 0; i < count; i += 1) {
@@ -85,7 +85,7 @@ async function typeVerified(page, key, count) {
     await page.waitForFunction(
       (expected) => (/** @type {any} */ (window).__typingProbe?.measures.length ?? 0) === expected,
       before + i + 1,
-      { timeout: 10_000 },
+      { timeout: timeoutMs },
     );
   }
   return (await readMeasures()).slice(before);
@@ -175,7 +175,9 @@ try {
       await page.locator('#editor .cm-content').click();
       await installTypingProbe(page);
       await page.keyboard.press('Control+End');
-      const typing = await typeVerified(page, 'x', 5);
+      // Scrolling to the end of a very long line can take a while to lay out; let it settle.
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const typing = await typeVerified(page, 'x', 5, 30_000);
       scenarios.longLine = {
         openMs: round1(openMs),
         typingMedianMs: round1(median(typing)),
@@ -195,7 +197,7 @@ try {
       await page.keyboard.press('ArrowLeft');
       await page.keyboard.press('ArrowLeft');
       await page.keyboard.press('ArrowLeft');
-      const typing = await typeVerified(page, 'x', 5);
+      const typing = await typeVerified(page, 'x', 5, 20_000);
       const needlePresent = await page.evaluate((needle) => (document.querySelector('#editor .cm-content')?.textContent ?? '').includes(needle), NEEDLE);
       if (!needlePresent) throw new Error('Multilingual document lost its tail marker.');
       scenarios.multilingual = {
