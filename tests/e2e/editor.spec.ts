@@ -366,7 +366,7 @@ test('saving a shared document keeps typing in the focused split', async ({ page
   await expect(page.locator('#editor .cm-content')).toContainText('shared text continued');
 });
 
-test('toolbar format and undo act on the pane last typed in, not the primary', async ({ page }) => {
+test('menu format and undo act on the pane last typed in, not the primary', async ({ page }) => {
   await fresh(page);
   await page.locator('#split-button').click();
   await page.locator('#split-doc-select').selectOption({ label: 'welcome.py' });
@@ -378,13 +378,31 @@ test('toolbar format and undo act on the pane last typed in, not the primary', a
   await page.keyboard.down('Shift');
   for (let i = 0; i < 4; i += 1) await page.keyboard.press('ArrowLeft');
   await page.keyboard.up('Shift');
-  // A toolbar click blurs both editors; the command must still target the split pane.
-  await page.locator('[data-action="bold"]').first().click();
+  // Opening the Edit menu blurs both editors; the command must still target the split pane.
+  await page.locator('[data-menu="edit"]').click();
+  await page.locator('[data-menu-panel="edit"] [data-action="bold"]').click();
   await expect(secondary).toContainText('**beta**');
   await expect(primary).not.toContainText('beta');
-  await page.locator('[data-action="undo"]').first().click();
+  await page.locator('[data-menu="edit"]').click();
+  await page.locator('[data-menu-panel="edit"] [data-action="undo"]').click();
   await expect(secondary).toContainText(' beta');
   await expect(secondary).not.toContainText('**beta**');
+});
+
+test('the split pane undoes and redoes its own edits without touching the primary', async ({ page }) => {
+  await fresh(page);
+  await page.locator('#split-button').click();
+  await page.locator('#split-doc-select').selectOption({ label: 'welcome.py' });
+  const secondary = page.locator('#split-editor .cm-content');
+  const primary = page.locator('#editor .cm-content');
+  await secondary.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' BBB');
+  await page.keyboard.press('Control+z');
+  await expect(secondary).not.toContainText('BBB');
+  await page.keyboard.press('Control+Shift+z');
+  await expect(secondary).toContainText('BBB');
+  await expect(primary).not.toContainText('BBB');
 });
 
 test('primary undo after closing the split undoes primary edits only', async ({ page }) => {
@@ -399,11 +417,6 @@ test('primary undo after closing the split undoes primary edits only', async ({ 
   await secondary.click();
   await page.keyboard.press('Control+End');
   await page.keyboard.insertText(' BBB');
-  // The split pane undoes and redoes its own edit without touching the primary text.
-  await page.keyboard.press('Control+z');
-  await expect(secondary).not.toContainText('BBB');
-  await page.keyboard.press('Control+Shift+z');
-  await expect(secondary).toContainText('BBB');
   await page.locator('#split-close').click();
   await primary.click();
   await page.keyboard.press('Control+z');
