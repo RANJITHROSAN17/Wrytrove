@@ -40,7 +40,19 @@ jobs:
       # the RustSec database against the locked versions and fails on anything not deliberately
       # recorded in scripts/rust-advisories.json.
       - name: Rust dependency advisories
-        run: npm run audit:rust
+        run: |
+          set -o pipefail
+          npm run audit:rust 2>&1 | tee rust-advisories-output.txt
+
+      - name: Report advisory check failures as annotations
+        if: ${{ failure() }}
+        run: |
+          if [ ! -f rust-advisories-output.txt ]; then
+            echo '::error title=Rust advisory check::No audit output was captured.'
+            exit 0
+          fi
+          excerpt=$(tail -n 40 rust-advisories-output.txt | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN{ORS="%0A"} {print}')
+          echo "::error title=Rust advisory check::${excerpt}"
 
       - name: VAL-05 study kit privacy and fixture guard
         run: npm run study:check

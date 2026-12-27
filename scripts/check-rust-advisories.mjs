@@ -18,11 +18,11 @@
  * Network access is required for step 2. CI has it; `--offline` reuses a local clone for repeat runs.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const ADVISORY_REPO = 'https://github.com/rustsec/advisory-db.git';
+const ADVISORY_REPO = process.env.WRYTROVE_ADVISORY_REPO ?? 'https://github.com/rustsec/advisory-db.git';
 import { dirname, join as joinPath, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -112,9 +112,33 @@ function satisfies(version, requirement) {
 
 /** @param {string} directory @returns {string} */
 function sparseClone(directory) {
-  execFileSync('git', ['clone', '--depth', '1', '--filter=blob:none', '--sparse', ADVISORY_REPO, directory], { stdio: 'pipe' });
-  execFileSync('git', ['-C', directory, 'sparse-checkout', 'set', 'crates'], { stdio: 'pipe' });
-  return join(directory, 'crates');
+  // Anonymous clones of the advisory DB are occasionally refused by GitHub's rate limits, which
+  // used to fail every PR in flight with an unexplained exit code while a neighbouring job's clone
+  // succeeded. Retry with a short backoff and leave a message that names the cause; the gate still
+  // fails closed when the database cannot be reached at all.
+  const attempts = 3;
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    // A refused attempt can leave a partially populated directory that the next clone would reject.
+    rmSync(directory, { recursive: true, force: true });
+    try {
+      execFileSync('git', ['clone', '--depth', '1', '--filter=blob:none', '--sparse', ADVISORY_REPO, directory], { stdio: 'pipe' });
+      execFileSync('git', ['-C', directory, 'sparse-checkout', 'set', 'crates'], { stdio: 'pipe' });
+      return join(directory, 'crates');
+    } catch (error) {
+      lastError = error;
+      blockFor(attempt * attempt * 1_000);
+    }
+  }
+  throw new Error(
+    `Could not clone the RustSec advisory database (${ADVISORY_REPO}) after ${attempts} attempts: ${lastError?.message ?? lastError}. ` +
+      'This is usually a transient network or rate-limit problem, not an advisory finding — re-run the failed job.',
+  );
+}
+
+/** Synchronous sleep so the retry backoff works inside the CLI without an async rewrite. */
+function blockFor(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 /**
@@ -216,4 +240,11 @@ function main() {
   );
 }
 
-main();
+try {
+  main();
+} catch (error) {
+  // Diagnosable one-liners instead of stack traces: every deliberate throw in this script is a
+  // sentence a maintainer or contributor can act on.
+  console.error(error instanceof Error ? error.message : error);
+  process.exitCode = 1;
+}

@@ -15,11 +15,12 @@ const repoRoot = resolve(__dirname, '..');
 function fixture(lockfile: string, advisories: { crate: string; id: string; patched: string[]; unaffected?: string[]; informational?: string }[]) {
   const root = mkdtempSync(join(tmpdir(), 'rust-adv-test-'));
   const db = join(root, 'advisory-db');
+  // The script resolves its own paths relative to itself, so copying it into the fixture makes the
+  // fixture self-contained: its lockfile and its allow-list are the ones under test. This must run
+  // before the advisory loop so an empty database still yields a runnable fixture.
+  cpSync(join(repoRoot, 'scripts'), join(root, 'scripts'), { recursive: true });
   for (const advisory of advisories) {
     const dir = join(db, 'crates', advisory.crate);
-    // The script resolves its own paths relative to itself, so copying it into the fixture makes the
-    // fixture self-contained: its lockfile and its allow-list are the ones under test.
-    cpSync(join(repoRoot, 'scripts'), join(root, 'scripts'), { recursive: true });
     execFileSync('mkdir', ['-p', dir]);
     const lines = [
       '```toml',
@@ -54,6 +55,22 @@ function run(root: string, db: string): { code: number; stdout: string; stderr: 
     const stdout = execFileSync('node', [join(root, 'scripts', 'check-rust-advisories.mjs'), '--offline'], {
       cwd: root,
       env: { ...process.env, RUSTSEC_ADVISORY_DB: db },
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
+    return { code: 0, stdout, stderr: '' };
+  } catch (error) {
+    const failure = error as { status?: number; stdout?: string; stderr?: string };
+    return { code: failure.status ?? 1, stdout: failure.stdout ?? '', stderr: failure.stderr ?? '' };
+  }
+}
+
+/** Like `run`, but with full control over the environment (no `--offline`, custom repo source). */
+function runWithEnv(root: string, env: NodeJS.ProcessEnv): { code: number; stdout: string; stderr: string } {
+  try {
+    const stdout = execFileSync('node', [join(root, 'scripts', 'check-rust-advisories.mjs')], {
+      cwd: root,
+      env,
       encoding: 'utf8',
       stdio: 'pipe',
     });
@@ -134,6 +151,22 @@ describe('Rust advisory gate', () => {
     expect(result.code).not.toBe(0);
     expect(result.stderr).toContain('Unsupported range syntax');
   });
+
+  it('fails closed with a transient-clone diagnosis when the advisory database cannot be fetched', () => {
+    // The gate clones the live RustSec database, and GitHub occasionally refuses anonymous clones.
+    // A refusal must never read as "no advisories" (fail closed) and must say it is a fetch
+    // problem, not an advisory finding, so a maintainer knows to re-run the job.
+    const { root } = fixture(lockfile([{ name: 'serde_json', version: '1.0.157' }]), []);
+    const result = runWithEnv(root, {
+      ...process.env,
+      // Force the clone path even on machines where the developer has RUSTSEC_ADVISORY_DB set.
+      RUSTSEC_ADVISORY_DB: '',
+      WRYTROVE_ADVISORY_REPO: 'file:///nonexistent/rustsec-advisory-db',
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('Could not clone the RustSec advisory database');
+    expect(result.stderr).toContain('re-run the failed job');
+  }, 30_000);
 });
 
 describe('the committed lockfile', () => {
