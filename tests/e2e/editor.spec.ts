@@ -366,10 +366,11 @@ test('saving a shared document keeps typing in the focused split', async ({ page
   await expect(page.locator('#editor .cm-content')).toContainText('shared text continued');
 });
 
+// fresh() opens welcome.py as the active tab, so the split pane defaults to quick-notes.md —
+// two different documents, which is what makes the cross-pane assertions below meaningful.
 test('menu format and undo act on the pane last typed in, not the primary', async ({ page }) => {
   await fresh(page);
   await page.locator('#split-button').click();
-  await page.locator('#split-doc-select').selectOption({ label: 'welcome.py' });
   const secondary = page.locator('#split-editor .cm-content');
   const primary = page.locator('#editor .cm-content');
   await secondary.click();
@@ -392,7 +393,6 @@ test('menu format and undo act on the pane last typed in, not the primary', asyn
 test('the split pane undoes and redoes its own edits without touching the primary', async ({ page }) => {
   await fresh(page);
   await page.locator('#split-button').click();
-  await page.locator('#split-doc-select').selectOption({ label: 'welcome.py' });
   const secondary = page.locator('#split-editor .cm-content');
   const primary = page.locator('#editor .cm-content');
   await secondary.click();
@@ -412,7 +412,6 @@ test('primary undo after closing the split undoes primary edits only', async ({ 
   await page.keyboard.press('Control+End');
   await page.keyboard.insertText(' AAA');
   await page.locator('#split-button').click();
-  await page.locator('#split-doc-select').selectOption({ label: 'welcome.py' });
   const secondary = page.locator('#split-editor .cm-content');
   await secondary.click();
   await page.keyboard.press('Control+End');
@@ -421,14 +420,13 @@ test('primary undo after closing the split undoes primary edits only', async ({ 
   await primary.click();
   await page.keyboard.press('Control+z');
   await expect(primary).not.toContainText('AAA');
-  await page.getByRole('tab', { name: /welcome\.py/ }).click();
+  await page.getByRole('tab', { name: /quick-notes\.md/ }).click();
   await expect(primary).toContainText('BBB');
 });
 
 test('split header distinguishes unsaved edits from edits held in local recovery', async ({ page }) => {
   await fresh(page);
   await page.locator('#split-button').click();
-  await page.locator('#split-doc-select').selectOption({ label: 'welcome.py' });
   const secondary = page.locator('#split-editor .cm-content');
   await secondary.click();
   await page.keyboard.press('Control+End');
@@ -436,6 +434,6 @@ test('split header distinguishes unsaved edits from edits held in local recovery
   const dirty = page.locator('#split-dirty');
   await expect(dirty).toBeVisible();
   await expect.poll(() => dirty.textContent()).toMatch(/recovery/i);
-  const tab = page.locator('.tab', { hasText: 'welcome.py' });
+  const tab = page.locator('.tab', { hasText: 'quick-notes.md' });
   await expect(tab).toHaveAttribute('data-persistence', 'held-in-recovery');
 });
