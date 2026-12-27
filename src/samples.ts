@@ -44,7 +44,7 @@ Welcome to Wrytrove, your simple text editor for notes, code, and everything in 
 - Open a text or code file with Ctrl+O.
 - Save your work with Ctrl+S.
 - Search or replace with Ctrl+F or Ctrl+H.
-- Change the language from the toolbar above the editor.
+- Use the toolbar to change syntax highlighting, or choose the interface language in Settings.
 
 ## Your work is yours
 
