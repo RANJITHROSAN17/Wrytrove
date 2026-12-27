@@ -307,3 +307,61 @@ test('unload warns until the latest edit is journaled, including same-length rep
   await page.reload();
   await expect(page.locator('.cm-content')).toHaveText('bravo');
 });
+
+test('Save and Save As target the focused secondary file without cleaning the primary file', async ({ page }) => {
+  await fresh(page);
+  await page.locator('#editor .cm-content').click();
+  await page.keyboard.insertText('primary-only');
+  await page.locator('#split-button').click();
+  const secondary = page.locator('#split-editor .cm-content');
+  await secondary.click();
+  for (const chord of ['Control+s', 'Control+Shift+s']) {
+    await page.keyboard.press('Control+End');
+    await page.keyboard.insertText('secondary-only');
+    const download = page.waitForEvent('download');
+    await page.keyboard.press(chord);
+    const file = await download;
+    expect(file.suggestedFilename()).toBe('quick-notes.md');
+    const text = await readFile(await file.path(), 'utf8');
+    expect(text).toContain('secondary-only');
+    expect(text).not.toContain('primary-only');
+    await expect(page.locator('#split-dirty')).toBeHidden();
+    await expect(page.locator('#toolbar-dirty')).toBeVisible();
+    await expect(secondary).toBeFocused();
+  }
+});
+
+test('promoting a split document retains primary editing after the split closes', async ({ page }) => {
+  await fresh(page);
+  await page.locator('#split-button').click();
+  await page.locator('#split-editor .cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' from split');
+  await page.locator('#split-close').click();
+  const note = page.getByRole('tab', { name: /quick-notes\.md/ });
+  await note.click();
+  const primary = page.locator('#editor .cm-content');
+  await expect(primary).toHaveAccessibleName('Document text');
+  await primary.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' from primary');
+  await page.getByRole('tab', { name: /welcome\.py/ }).click();
+  await note.click();
+  await expect(primary).toContainText('from split from primary');
+});
+
+test('saving a shared document keeps typing in the focused split', async ({ page }) => {
+  await fresh(page);
+  await page.locator('#split-button').click();
+  await page.locator('#split-doc-select').selectOption({ label: 'welcome.py' });
+  const secondary = page.locator('#split-editor .cm-content');
+  await secondary.click();
+  await page.keyboard.insertText('shared text');
+  const download = page.waitForEvent('download');
+  await page.keyboard.press('Control+s');
+  expect((await download).suggestedFilename()).toBe('welcome.py');
+  await expect(page.locator('#split-dirty')).toBeHidden();
+  await expect(secondary).toBeFocused();
+  await page.keyboard.insertText(' continued');
+  await expect(page.locator('#editor .cm-content')).toContainText('shared text continued');
+});

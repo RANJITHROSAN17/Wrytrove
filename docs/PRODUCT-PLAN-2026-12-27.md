@@ -14,7 +14,9 @@ The release test is whether someone can edit, recover, compare and move those fi
 
 ## 2. Make editing predictable (P1)
 
-Trace primary and secondary pane changes through `onSplitEditorUpdate`, `switchDoc` and `scheduleAutosave`. Background edits schedule recovery while autosave targets the active tab. Show which tabs are saved to disk versus held locally. Test split edits, undo, focus, external replacement and close in both orders. Keep autosave opt-in.
+Batch 1 covers keyboard Save and Save As in the focused split, continued typing after a shared-document save, and switching a secondary document back into the primary editor. The secondary pane now sends edits and selections to the document's primary state so the primary update listener survives closing the split. See `tests/e2e/editor.spec.ts`.
+
+Remaining work includes menu and toolbar targeting, undo across pane switches and autosave feedback. Background edits schedule recovery while autosave targets the active tab. Show which tabs are saved to disk versus held locally. Test split edits, undo, focus, external replacement and close in both orders. Keep autosave opt-in.
 
 Move recovery coordination out of the 4,597-line baseline `src/main.ts` after the tests cover these transitions. Keep one owner for the journal queue and session snapshot. Require delayed-write tests to prove older completions cannot clear newer changes.
 
