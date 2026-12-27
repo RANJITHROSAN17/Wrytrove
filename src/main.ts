@@ -59,7 +59,7 @@ import { Workbench } from './workbench';
 import { buildToolCatalog, composeToolAnswer, describeToolRequest, parseToolRequest, TOOL_REQUEST_INSTRUCTION, type ToolCatalogEntry } from './mcp-tools';
 import { MarkdownPreview } from './markdown-preview';
 import { ALLOWED_PREVIEW_TAGS, type PreviewNode } from './markdown-preview-contract';
-import { buildExportPlan, buildSelfContainedHtml, type ExportDocumentPlan } from './export-document';
+import type { ExportDocumentPlan } from './export-document';
 import { DictationEngine, LOCAL_SPEECH_ENDPOINTS, defaultDictationDependencies, joinDictatedText, normalizeChunkMs, normalizeSpeechLanguage, remapDictatedSpan, speechEndpoint, type DictationStatus } from './dictation';
 import { applyLineOperation, type LineOperation } from './line-ops';
 import { applySmartTypography, toggleBold, toggleBulletList, toggleHeading, toggleItalic, toggleInlineCode, toggleNumberedList, toggleQuote, toggleStrikethrough, toggleTaskList, wrapCodeBlock, wrapLink, type TextEdit } from './markdown-format';
@@ -257,6 +257,8 @@ class WrytroveApp {
   private splitSyncing = false;
   private splitLanguageSerial = 0;
   private splitRenderedVersion = '';
+  // Load the Markdown parser only when Print / Export is requested.
+  private exportTools!: typeof import('./export-document');
   private exportSourceDocId = '';
 
   constructor() {
@@ -3181,7 +3183,7 @@ class WrytroveApp {
         if (pane === 'secondary') this.splitView?.focus();
         break;
       }
-      case 'print-export': this.openExportDialog(this.commandDoc(pane).id); break;
+      case 'print-export': await this.openExportDialog(this.commandDoc(pane).id); break;
       case 'close': await this.closeDoc(this.commandDoc(pane).id); break;
       case 'undo': { const target = this.commandView(pane); undo(target); target.focus(); break; }
       case 'redo': { const target = this.commandView(pane); redo(target); target.focus(); break; }
@@ -3504,8 +3506,16 @@ class WrytroveApp {
     } catch { /* Keep plain text if syntax highlighting cannot load for secondary pane. */ }
   }
 
-  private openExportDialog(preferredDocId?: string): void {
-    const doc = this.docs.find((item) => item.id === preferredDocId) ?? this.active;
+  private async openExportDialog(sourceId: string): Promise<void> {
+    try {
+      this.exportTools = await import('./export-document');
+    } catch (error) {
+      this.toast(`Could not load Print / Export: ${this.errorText(error)}`);
+      return;
+    }
+    // The original tab may have closed while loading. Never substitute another file.
+    const doc = this.docs.find((item) => item.id === sourceId);
+    if (!doc || document.querySelector('dialog[open]')) return;
     this.exportSourceDocId = doc.id;
     const markdownCheck = $<HTMLInputElement>('#export-as-markdown');
     markdownCheck.checked = isMarkdownName(doc.name);
@@ -3518,7 +3528,7 @@ class WrytroveApp {
   private currentExportPlan(): ExportDocumentPlan {
     const doc = this.docs.find((item) => item.id === this.exportSourceDocId) || this.active;
     const markdown = $<HTMLInputElement>('#export-as-markdown').checked;
-    return buildExportPlan({
+    return this.exportTools.buildExportPlan({
       name: doc.name,
       text: doc.state.doc.toString(),
       markdown,
@@ -3584,10 +3594,10 @@ class WrytroveApp {
   private async exportHtmlFile(): Promise<void> {
     const doc = this.docs.find((item) => item.id === this.exportSourceDocId) || this.active;
     const markdown = $<HTMLInputElement>('#export-as-markdown').checked;
-    const plan = buildExportPlan({ name: doc.name, text: doc.state.doc.toString(), markdown });
+    const plan = this.exportTools.buildExportPlan({ name: doc.name, text: doc.state.doc.toString(), markdown });
     const target = await chooseSaveTarget(plan.filename);
     if (!target) return;
-    const html = buildSelfContainedHtml({ name: doc.name, text: doc.state.doc.toString(), markdown });
+    const html = this.exportTools.buildSelfContainedHtml({ name: doc.name, text: doc.state.doc.toString(), markdown });
     const bytes = new TextEncoder().encode(html);
     try {
       await writeTo(target.ref, bytes, target.name, null);

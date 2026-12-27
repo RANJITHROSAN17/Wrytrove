@@ -20,6 +20,8 @@ Batch 2 (this change): toolbar, menu, command-palette and keyboard commands reso
 
 ## 3. Measure startup and large files (P1)
 
+Batch 1 deferred Print / Export and its Markdown parser. On Linux with Vite 8.4.4, the entry script fell from 923.22 to 811.23 kB (299.77 to 249.56 kB gzip) against 4663617. Reproduce with `npm run build -- --manifest` and check that `src/export-document.ts` is a dynamic entry in `dist/.vite/manifest.json`. Chromium requested the 112.12 kB export chunk only on first use. Startup latency and native WebView2 measurements remain pending.
+
 The Linux production build emitted an approximately 911 kB minified entry chunk. This is a bundle warning, not a measured latency regression. Use `benchmarks/product/run.mjs` and the Windows probe on the same machine and fixture set for Wrytrove, Notepad++, VS Code and Obsidian where workflows overlap. Record versions, hardware and raw results.
 
 Measure cold open to first editable keystroke, typing latency, search, peak memory and exit with dirty tabs. Include a long line, multilingual Markdown and files on each side of the editable limit. Profile before deferring optional panels. Require repeatable improvement with no recovery or offline regression before shipping.
