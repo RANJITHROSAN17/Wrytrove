@@ -34,6 +34,7 @@
     "check:scripts": "tsc --noEmit -p tsconfig.scripts.json && tsc --noEmit -p tsconfig.scripts-strict.json",
     "roadmap:drift": "node --import tsx scripts/discover.ts .github/roadmap.json",
     "check:bundle": "node scripts/check-bundle-budget.mjs",
+    "benchmark:editor": "node scripts/benchmark-editor.mjs",
     "benchmark:startup": "node scripts/benchmark-startup.mjs"
   },
   "dependencies": {

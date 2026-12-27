@@ -28,6 +28,14 @@ The Linux production build emitted an approximately 911 kB minified entry chunk.
 
 Measure cold open to first editable keystroke, typing latency, search, peak memory and exit with dirty tabs. Include a long line, multilingual Markdown and files on each side of the editable limit. Profile before deferring optional panels. Require repeatable improvement with no recovery or offline regression before shipping.
 
+### Batch 3 · Browser readiness and editing
+
+Run `npm run build`, install Chromium with `npx playwright install chromium` if needed, then run `npm run --silent benchmark:editor`. Set `CHROMIUM_PATH` to use an existing Chromium executable. The script serves the existing production build on loopback. Rebuild after changes.
+
+Five fresh contexts share one headless browser. Readiness starts at navigation and ends when the primary editable surface exists and the app leaves its inert state. Each run focuses the default sample, moves to its start and presses X 21 times. Each press must prepend exactly one lowercase x to the rendered editor text. Timings span keydown to the observed DOM change. The first press is reported separately. The remaining 100 samples use nearest-rank percentiles.
+
+[Linux sandbox run on c050a04](../benchmarks/results/editor-linux-c050a04.json) recorded median readiness of 188.5 ms, median first edit of 13 ms and subsequent edits of 3.4 ms median and 6.1 ms p95. These figures exclude browser launch, paint and native WebView2 startup. Use them for same-environment comparisons only. Large documents and native Windows still need separate measurements.
+
 ## 4. Finish everyday workflows (P1)
 
 - Run the [accessibility checks](ACCESSIBILITY-VALIDATION.md) with keyboard, Narrator, high contrast and Windows scaling. Require visible focus and return to the initiating control after every dialog.
