@@ -5,7 +5,7 @@
 <h1 align="center">Wrytrove</h1>
 
 <p align="center">
-  <strong>A local-first Windows text, code, and Markdown editor built for plain-file portability, crash-safe recovery, and verifiable AI.</strong>
+  <strong>A local-first Windows editor for code, Markdown and plain text, with crash recovery and reviewable AI suggestions.</strong>
 </p>
 
 <p align="center">
@@ -125,7 +125,11 @@ npm ci
 
 ## Contributing
 
-Contributions are welcome! Non-Windows development (Linux/macOS) is fully supported for TypeScript, Vitest, and Vite workflows. See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+**Try a Markdown edit.** In a disposable document, type three lines, turn them into a checklist, then undo the change. If the text or selection surprises you, [check existing issues](https://github.com/RANJITHROSAN17/Wrytrove/issues) and include the sample text, exact steps, editor version and expected result.
+
+**Contribute from Linux, macOS or Windows.** With the repository cloned and Node.js installed, run `npm ci` and then `npm test` from the project root. The TypeScript tests do not require the Windows desktop build. A focused regression test for a reproducible editing problem is a useful first patch.
+
+Read the [contribution guide](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md) before submitting.
 
 ## License
 
