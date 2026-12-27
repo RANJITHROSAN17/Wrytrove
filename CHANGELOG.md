@@ -2,6 +2,13 @@
 
 ## Unreleased — after 0.5.0
 
+### Phase 3 Batch 2 — bundle budget gate and startup baseline
+
+- **Entry-chunk growth now fails CI** (`scripts/check-bundle-budget.mjs`): after the production build with manifest, entry JS must stay within 860 kB raw / 262 kB gzip (measured 811.2 / 246.8 kB after Batch 1), total JS within 2,400 kB, and Print / Export must remain a dynamic entry chunk. Raising a budget requires a documented reason in the product plan.
+- **Repeatable startup floor** (`scripts/benchmark-startup.mjs`, `npm run benchmark:startup`): records production build time, dev/preview server cold start to first HTTP 200, and manifest asset sizes with optional JSON output. Sandbox baseline: build 7.3 s, dev ready ~0.34-0.44 s, preview ready ~0.22 s (Linux, Node 22, 2 CPUs — regression comparison only, not a product claim).
+- **Recorded large-file and pure-path baselines**: full-file search over real 100 MiB / 500 MiB fixtures completed in 879 ms / 3,811 ms with ~16-19 MiB peak RSS growth (`npm run benchmark:large-file`); 20 MiB decode 18.3 ms mean and 5,000-file Quick Open ranking 3.9 ms (`npm run benchmark`).
+- Browser cold-open and WebView2 measurements, plus Workbench/language-data lazy-loading candidates, remain tracked in `docs/PRODUCT-PLAN-2026-12-27.md` §3.
+
 ### Phase 2 Batch 2 — focus-aware commands, per-pane undo, honest save state
 
 - **Toolbar, menu and palette commands now act on the pane you were typing in** (`src/main.ts`, `src/tab-ops.ts`): formatting, undo/redo, select-all, save, export and close resolve the last-focused editor pane instead of always hitting the primary editor. A toolbar click blurs both panes, so the target is remembered from the last pane that held focus — Bold clicked after selecting text in the split pane now formats the split pane.
