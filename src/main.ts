@@ -1361,7 +1361,7 @@ class WrytroveApp {
       // Clicking the toolbar save button leaves focus on that button, so anything typed, pasted or
       // dictated straight after a save would be dropped. A keyboard save is already here, which
       // makes this a no-op rather than a second code path.
-      if (doc.id === this.activeId) this.view.focus();
+      if (doc.id === this.activeId && !this.splitView?.hasFocus) this.view.focus();
       return true;
     } catch (error) {
       if (error instanceof NativeSaveError && (error.phase === 'replace' || error.phase === 'unknown')) {
@@ -3322,7 +3322,14 @@ class WrytroveApp {
       }
       return;
     }
-    doc.state = update.state;
+    // Keep the primary state's listener, undo history and accessibility label. Installing
+    // the secondary state here makes future primary edits stop tracking after split close.
+    if (update.docChanged || update.selectionSet) {
+      doc.state = doc.state.update({
+        changes: update.changes,
+        selection: update.state.selection,
+      }).state;
+    }
     if (update.docChanged) {
       doc.revision++;
       this.splitRenderedVersion = `${doc.id}:${doc.revision}`;
@@ -4786,7 +4793,11 @@ class WrytroveApp {
       this.toast(`Built-in navigation kept for ${resolution.reservedConflict}.`);
     }
     if (resolution.shortcut.kind === 'format') this.runFormat(resolution.shortcut.format);
-    else void this.handleAction(resolution.shortcut.action);
+    else if (this.splitView?.hasFocus && (resolution.shortcut.action === 'save' || resolution.shortcut.action === 'save-as')) {
+      // Resolve focus before any picker or asynchronous action can move it.
+      const target = this.docs.find((doc) => doc.id === this.splitDocId);
+      if (target) void this.saveDoc(target, resolution.shortcut.action === 'save-as');
+    } else void this.handleAction(resolution.shortcut.action);
   }
 
   private bindBrowserDrop(): void {
