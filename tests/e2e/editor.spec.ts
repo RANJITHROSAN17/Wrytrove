@@ -365,3 +365,64 @@ test('saving a shared document keeps typing in the focused split', async ({ page
   await page.keyboard.insertText(' continued');
   await expect(page.locator('#editor .cm-content')).toContainText('shared text continued');
 });
+
+test('toolbar format and undo act on the pane last typed in, not the primary', async ({ page }) => {
+  await fresh(page);
+  await page.locator('#split-button').click();
+  await page.locator('#split-doc-select').selectOption({ label: 'welcome.py' });
+  const secondary = page.locator('#split-editor .cm-content');
+  const primary = page.locator('#editor .cm-content');
+  await secondary.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' beta');
+  await page.keyboard.down('Shift');
+  for (let i = 0; i < 4; i += 1) await page.keyboard.press('ArrowLeft');
+  await page.keyboard.up('Shift');
+  // A toolbar click blurs both editors; the command must still target the split pane.
+  await page.locator('[data-action="bold"]').first().click();
+  await expect(secondary).toContainText('**beta**');
+  await expect(primary).not.toContainText('beta');
+  await page.locator('[data-action="undo"]').first().click();
+  await expect(secondary).toContainText(' beta');
+  await expect(secondary).not.toContainText('**beta**');
+});
+
+test('primary undo after closing the split undoes primary edits only', async ({ page }) => {
+  await fresh(page);
+  const primary = page.locator('#editor .cm-content');
+  await primary.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' AAA');
+  await page.locator('#split-button').click();
+  await page.locator('#split-doc-select').selectOption({ label: 'welcome.py' });
+  const secondary = page.locator('#split-editor .cm-content');
+  await secondary.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' BBB');
+  // The split pane undoes and redoes its own edit without touching the primary text.
+  await page.keyboard.press('Control+z');
+  await expect(secondary).not.toContainText('BBB');
+  await page.keyboard.press('Control+Shift+z');
+  await expect(secondary).toContainText('BBB');
+  await page.locator('#split-close').click();
+  await primary.click();
+  await page.keyboard.press('Control+z');
+  await expect(primary).not.toContainText('AAA');
+  await page.getByRole('tab', { name: /welcome\.py/ }).click();
+  await expect(primary).toContainText('BBB');
+});
+
+test('split header distinguishes unsaved edits from edits held in local recovery', async ({ page }) => {
+  await fresh(page);
+  await page.locator('#split-button').click();
+  await page.locator('#split-doc-select').selectOption({ label: 'welcome.py' });
+  const secondary = page.locator('#split-editor .cm-content');
+  await secondary.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' held');
+  const dirty = page.locator('#split-dirty');
+  await expect(dirty).toBeVisible();
+  await expect.poll(() => dirty.textContent()).toMatch(/recovery/i);
+  const tab = page.locator('.tab', { hasText: 'welcome.py' });
+  await expect(tab).toHaveAttribute('data-persistence', 'held-in-recovery');
+});

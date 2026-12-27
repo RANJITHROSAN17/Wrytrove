@@ -2,6 +2,16 @@
 
 ## Unreleased — after 0.5.0
 
+### Phase 2 Batch 2 — focus-aware commands, per-pane undo, honest save state
+
+- **Toolbar, menu and palette commands now act on the pane you were typing in** (`src/main.ts`, `src/tab-ops.ts`): formatting, undo/redo, select-all, save, export and close resolve the last-focused editor pane instead of always hitting the primary editor. A toolbar click blurs both panes, so the target is remembered from the last pane that held focus — Bold clicked after selecting text in the split pane now formats the split pane.
+- **Undo histories stay with their pane** (`src/main.ts`): edits made in the secondary pane are recorded in that document's history (forwarded user events), while an undo in the split pane reaches the document state as an external change mapped through its history rather than consuming the primary pane's undo stack. Closing the split and pressing Ctrl+Z undoes the last primary edit — never a split-pane edit — and each pane undoes/redoes its own work while open.
+- **Autosave covers edits from either pane** (`src/main.ts`): passes run over the documents edited since the last pass (split-pane typing, background replace, switching away from a dirty tab), still refuse tabs with a detected external change, and re-queue a document edited again during its write.
+- **Saved vs held is visible per tab** (`src/tab-ops.ts`, `src/main.ts`): tabs and the split header now distinguish saved-to-disk, held in local recovery, and recovery-unavailable, refreshed after each recovery journal pass.
+- **External changes are detected in the split pane too** (`src/main.ts`): the file shown in the secondary pane gets the same focus-time disk probe and its own header warning, so autosave suppression and save-time conflict prompts behave the same in both panes.
+- **Recovery queue and journal slots have one owner** (`src/recovery-coordinator.ts`): the serialized flush queue, live-companion registries and retired-entry deletion moved out of `src/main.ts` into a tested module; a slow older flush still cannot finish after a newer one.
+- Tests: pane-resolution and persistence-state units (`tests/tab-ops.test.ts`), coordinator queue/slot tests (`tests/recovery-coordinator.test.ts`), and browser regressions for toolbar targeting, per-pane undo and recovery indicators (`tests/e2e/editor.spec.ts`). Native Windows verification remains pending.
+
 ### Phase 1 Batch 2 — crash-proof recovery & independent draft preservation
 
 - **Fresh edits made while a recovered draft awaits review now survive an abrupt kill** (`src/main.ts`, `src/recovery-journal.ts`, `src/recovery-review.ts`): they are journaled under a separate companion id (`<tabId>~live`) with the association persisted in the sealed-or-plain manifest (`companionFor`), instead of having no journal entry at all. Startup groups held and live entries per tab and never lets the held draft replace newer live edits — including snapshots written before companions existed, which can carry the live edits in their own text. This closes the sealed-recovery case too, where the snapshot is redacted and previously held nothing.
