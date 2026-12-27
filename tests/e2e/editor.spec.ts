@@ -438,3 +438,20 @@ test('split header distinguishes unsaved edits from edits held in local recovery
   const tab = page.locator('.tab', { hasText: 'quick-notes.md' });
   await expect(tab).toHaveAttribute('data-persistence', 'held-in-recovery');
 });
+
+test('Print / Export loads on demand and a failed import leaves editing available', async ({ page }) => {
+  let requests = 0;
+  await page.route('**/src/export-document.ts*', async (route) => {
+    requests++;
+    await route.abort();
+  });
+  await fresh(page);
+  expect(requests).toBe(0);
+  await page.locator('[data-menu="file"]').click();
+  await page.locator('[data-menu-panel="file"] [data-action="print-export"]').click();
+  await expect(page.locator('#toast')).toContainText('Could not load Print / Export');
+  await expect(page.locator('#export-dialog')).not.toBeVisible();
+  await page.locator('#editor .cm-content').click();
+  await page.keyboard.insertText('still editable');
+  await expect(page.locator('#editor .cm-content')).toContainText('still editable');
+});
