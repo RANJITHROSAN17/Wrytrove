@@ -95,6 +95,12 @@ async function freshPage(browser, origin) {
   const page = await browser.newPage();
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
+  // Production Chromium offers showOpenFilePicker, which Playwright cannot drive as a
+  // filechooser event. Hide it (as the e2e suite's fresh() does) so opening uses the
+  // <input type="file"> fallback; the decoded-document path measured afterwards is the same.
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'showOpenFilePicker', { value: undefined });
+  });
   await page.goto(origin, { waitUntil: 'domcontentloaded' });
   await page.locator('#app:not([inert]) #editor .cm-content').waitFor({ timeout: 15_000 });
   return { page, errors };
