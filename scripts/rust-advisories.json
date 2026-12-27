@@ -14,11 +14,6 @@
       "reason": "Unmaintained upstream, no security defect and no replacement version. bincode reaches this lockfile only through Tauri's own dependency tree; Wrytrove does not use it directly."
     },
     {
-      "id": "RUSTSEC-2026-0543",
-      "package": "chrono",
-      "reason": "Unmaintained upstream. chrono is a transitive Tauri dependency; moving to jiff/time is a Tauri-side change, not something this repository can do without forking it."
-    },
-    {
       "id": "RUSTSEC-2026-0370",
       "package": "zvariant",
       "reason": "Crate merged into zbus 6; no patch release exists. Reaches the Linux (GTK/D-Bus) tree only, so Windows builds do not link it."
