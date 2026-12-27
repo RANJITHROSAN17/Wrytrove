@@ -400,7 +400,8 @@ test('the split pane undoes and redoes its own edits without touching the primar
   await page.keyboard.insertText(' BBB');
   await page.keyboard.press('Control+z');
   await expect(secondary).not.toContainText('BBB');
-  await page.keyboard.press('Control+Shift+z');
+  // CodeMirror redo: Ctrl+Y on Windows, Ctrl+Shift+Z on Linux/macOS.
+  await page.keyboard.press(process.platform === 'win32' ? 'Control+y' : 'Control+Shift+z');
   await expect(secondary).toContainText('BBB');
   await expect(primary).not.toContainText('BBB');
 });
