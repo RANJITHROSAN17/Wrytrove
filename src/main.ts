@@ -2560,6 +2560,8 @@ class WrytroveApp {
       const chord = getCommandChord(commandId, this.settings.keybindings).replace(/\+/gu, ' ');
       const item = document.querySelector<HTMLElement>(`[data-menu-panel] [data-action="${action}"] kbd`);
       if (item) item.textContent = chord;
+      const help = document.querySelector<HTMLElement>(`#help-dialog kbd[data-command="${commandId}"]`);
+      if (help) help.textContent = chord;
     }
     const saveTool = document.querySelector<HTMLElement>('.toolbar [data-action="save"]');
     if (saveTool) {
