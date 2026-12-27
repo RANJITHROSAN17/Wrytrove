@@ -43,6 +43,9 @@ const paths: Record<string, string> = {
   // A microphone, so the dictation button reads as "speak" rather than falling back to info.
   mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/>',
 };
+
+export const ICON_NAMES: readonly string[] = Object.keys(paths);
+
 export function icon(name: string, size = 16): string {
   return `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${paths[name] || paths.info}</svg>`;
 }
