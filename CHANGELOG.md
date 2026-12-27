@@ -2,6 +2,10 @@
 
 ## Unreleased — after 0.5.0
 
+### Phase 3 Batch 4 — large-file editor benchmark
+
+- **Large-file behavior is measured in the production editor** (`scripts/benchmark-large-editor.mjs`, `npm run benchmark:large-editor`, CI e2e job): open-to-editable and verified typing latency for a ~5 MB / 120,000-line document, a single 2 MB long line, and a multilingual document (CJK, emoji, combining marks, Arabic), plus jump-to-end responsiveness, in-editor find time-to-first-match, longtask accounting, and JS heap growth over 120 sustained keystrokes. Any verification failure fails the job.
+
 ### Phase 3 Batch 2 — bundle budget gate and startup baseline
 
 - **Entry-chunk growth now fails CI** (`scripts/check-bundle-budget.mjs`): after the production build with manifest, entry JS must stay within 860 kB raw / 262 kB gzip (measured 811.2 / 246.8 kB after Batch 1), total JS within 2,400 kB, and Print / Export must remain a dynamic entry chunk. Raising a budget requires a documented reason in the product plan.
