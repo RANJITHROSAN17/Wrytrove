@@ -32,6 +32,11 @@
       "id": "RUSTSEC-2026-0372",
       "package": "zvariant_derive",
       "reason": "Crate merged into zbus 6; no patch release exists. Linux-only dependency tree."
+    },
+    {
+      "id": "RUSTSEC-0000-0000",
+      "package": "zbus",
+      "reason": "Local D-Bus denial of service (unknown header field stalls the connection) fixed only in zbus 6.9.0, a semver-incompatible major release. zbus reaches this lockfile through tauri-plugin-opener and tauri-plugin-single-instance, so moving to zbus 6 is a Tauri-side change this repository cannot make without forking it. Wrytrove is a Windows editor: the Linux D-Bus tree is exercised only by CI and no Wrytrove code listens on the bus. The ID is the RustSec placeholder used while an official number is pending (advisory dated 2026-12-26); when it is renamed, this entry goes stale and must be updated to the real RUSTSEC ID."
     }
   ]
 }
