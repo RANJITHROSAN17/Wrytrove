@@ -4576,6 +4576,12 @@ class WrytroveApp {
       if (entry) void this.keepFileVersion(entry);
     });
     window.addEventListener('focus', () => { this.checkVisibleDisks(); });
+    // Synchronous pane tracking: CodeMirror's focusChanged listener updates are debounced
+    // (~10ms) and can be coalesced away when closeMenus() focuses the primary editor and a
+    // command immediately refocuses the split pane in the same handler. DOM focusin fires
+    // synchronously with .focus(), so the last-typed pane is always current at command time.
+    $('#editor').addEventListener('focusin', () => { this.editorFocusPane = 'primary'; });
+    $('#split-editor').addEventListener('focusin', () => { this.editorFocusPane = 'secondary'; });
     $('#capture-submit').addEventListener('click', () => { void this.submitCapture(); });
     $<HTMLTextAreaElement>('#capture-text').addEventListener('keydown', (event) => {
       if ((event as KeyboardEvent).key === 'Enter' && ((event as KeyboardEvent).ctrlKey || (event as KeyboardEvent).metaKey)) {
