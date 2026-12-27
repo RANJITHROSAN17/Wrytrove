@@ -130,6 +130,24 @@ jobs:
           set -o pipefail
           npm run test:e2e 2>&1 | tee e2e-output.txt
 
+      # Production-build benchmark (Phase 3): fails the job if a scenario cannot
+      # complete its verification, so large-file typing/search regressions surface here.
+      - name: Large-file editor benchmark
+        run: |
+          set -o pipefail
+          npm run build -- --manifest
+          npm run benchmark:large-editor 2>&1 | tee large-editor-output.txt
+
+      - name: Report large-file benchmark failures as annotations
+        if: ${{ failure() }}
+        run: |
+          if [ ! -f large-editor-output.txt ]; then
+            echo '::error title=Large-file benchmark::No benchmark output was captured.'
+            exit 0
+          fi
+          excerpt=$(tail -n 60 large-editor-output.txt | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN{ORS="%0A"} {print}')
+          echo "::error title=Large-file benchmark::${excerpt}"
+
       - name: Report browser test failures as annotations
         if: ${{ failure() }}
         run: |

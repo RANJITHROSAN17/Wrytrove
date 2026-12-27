@@ -35,7 +35,8 @@
     "roadmap:drift": "node --import tsx scripts/discover.ts .github/roadmap.json",
     "check:bundle": "node scripts/check-bundle-budget.mjs",
     "benchmark:editor": "node scripts/benchmark-editor.mjs",
-    "benchmark:startup": "node scripts/benchmark-startup.mjs"
+    "benchmark:startup": "node scripts/benchmark-startup.mjs",
+    "benchmark:large-editor": "node scripts/benchmark-large-editor.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.0",
