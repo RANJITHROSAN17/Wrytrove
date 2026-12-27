@@ -287,3 +287,23 @@ test('smart typography converts sequential keystrokes in EditorView, minimap red
   await page.locator('#confirm-actions button').first().click();
   expect(errors).toEqual([]);
 });
+
+test('unload warns until the latest edit is journaled, including same-length replacements', async ({ page }) => {
+  await fresh(page);
+  const warns = () => page.evaluate(() => {
+    const event = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  await page.keyboard.press('Control+n');
+  expect(await warns()).toBe(false);
+  await page.keyboard.insertText('alpha');
+  expect(await warns()).toBe(true);
+  await expect.poll(warns).toBe(false);
+  await page.keyboard.press('Control+a');
+  await page.keyboard.insertText('bravo');
+  expect(await warns()).toBe(true);
+  await expect.poll(warns).toBe(false);
+  await page.reload();
+  await expect(page.locator('.cm-content')).toHaveText('bravo');
+});

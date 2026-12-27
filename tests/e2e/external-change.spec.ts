@@ -231,3 +231,34 @@ test('native capture leaves an open dirty note intact and retains its old save i
   await expect(page.getByRole('heading', { name: 'File changed on disk' })).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as { __writeIdentity: string }).__writeIdentity)).toBe('0123456789abcdef0123456789abcdef');
 });
+
+test('closing a dirty tab under review protects both versions', async ({ page }) => {
+  await openNative(page);
+  // Simulate a crash after a newer journal commit but before its session snapshot.
+  await expect.poll(() => page.evaluate(async () => {
+    const path = '/src/storage.ts';
+    const session = await (await import(path)).loadSession();
+    return session?.documents.some((doc: { name: string }) => doc.name === 'draft.txt');
+  })).toBe(true);
+  await page.evaluate(async () => {
+    const storage = '/src/storage.ts', journal = '/src/recovery-journal-store.ts';
+    const session = await (await import(storage)).loadSession();
+    const doc = session.documents.find((item: { name: string }) => item.name === 'draft.txt');
+    const result = await (await import(journal)).commitDraft({
+      docId: doc.id, pathToken: null, baseHash: 'a'.repeat(64), sequence: 1, timestamp: Date.now(),
+      encoding: 'UTF-8', lineEnding: 'LF', cursor: 0, text: 'held draft',
+    });
+    if (!result.saved) throw new Error('Failed to seed recovery journal');
+  });
+  await page.reload();
+  await expect(page.locator('#draft-review')).toBeVisible();
+  await page.locator('.cm-content').click();
+  await page.keyboard.insertText('fresh edits');
+  await page.getByRole('button', { name: 'Close draft.txt', exact: true }).click();
+  await expect(page.locator('#draft-review-compare')).toBeFocused();
+  await expect(page.locator('.cm-content')).toContainText('fresh edits');
+  await page.locator('#draft-review-compare').click();
+  await expect(page.locator('.cm-content')).toContainText('held draft');
+  await page.locator('.tab').filter({ hasText: 'draft.txt' }).first().click();
+  await expect(page.locator('.cm-content')).toContainText('fresh edits');
+});

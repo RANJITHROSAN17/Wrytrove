@@ -1170,9 +1170,25 @@ class WrytroveApp {
     return false;
   }
 
+  // Only on exit. A timer or an in-flight write does not protect the current text and format.
+  private hasUnjournaledChanges(): boolean {
+    return this.docs.some((doc) => this.dirty(doc) && (
+      !this.settings.recovery || this.recoveryBlocked || this.recoveryFailed ||
+      this.pendingReview.has(doc.id) ||
+      doc.journalKey !== journalKeyOf(doc.state.doc.toString(), doc.encoding, doc.lineEnding)
+    ));
+  }
+
   private async confirmClose(doc: Doc): Promise<boolean> {
     if (doc.saving) { this.toast('Wait for the file to finish saving.'); return false; }
     if (this.pendingReview.has(doc.id)) {
+      // Consent to discard a held draft cannot authorize discarding newer editor changes.
+      if (this.dirty(doc)) {
+        this.switchDoc(doc.id);
+        this.toast('Review recovered drafts before closing. Compare draft opens a separate tab and keeps your edits.');
+        $('#draft-review-compare').focus();
+        return false;
+      }
       const choice = await this.confirm('Discard the recovered draft?', `“${doc.name}” changed on disk after your unsaved draft. Closing keeps the file version and discards the draft.`, [
         { id: 'cancel', label: 'Cancel' }, { id: 'discard', label: 'Discard draft', style: 'danger' },
       ]);
@@ -2213,13 +2229,19 @@ class WrytroveApp {
     retry.disabled = this.recoveryOperationBusy;
   }
 
-  /** Shows the review banner for the first held draft whose tab is still open. */
+  // The banner and both actions must refer to the same tab, including after a close attempt.
+  private reviewTarget(): string | undefined {
+    if (this.pendingReview.has(this.activeId)) return this.activeId;
+    return [...this.pendingReview.keys()].find((id) => this.docs.some((doc) => doc.id === id));
+  }
+
   private renderDraftReview(): void {
     const banner = $('#draft-review');
-    const entry = [...this.pendingReview.entries()].find(([id]) => this.docs.some((doc) => doc.id === id));
-    banner.hidden = !entry;
-    if (!entry) return;
-    const [id, { relation }] = entry;
+    const id = this.reviewTarget();
+    const held = id && this.pendingReview.get(id);
+    banner.hidden = !held;
+    if (!held) return;
+    const { relation } = held;
     const doc = this.docs.find((item) => item.id === id);
     if (!doc) return;
     const plan = planRecoveryReview(relation);
@@ -2266,6 +2288,7 @@ class WrytroveApp {
     await deleteDraftsFor(id);
     this.journaledIds.delete(id);
     doc.journalKey = null;
+    this.scheduleRecovery();
     this.renderAll();
   }
 
@@ -4202,11 +4225,11 @@ class WrytroveApp {
     $('#disk-change-reload').addEventListener('click', () => { void this.reloadActiveFromDisk(); });
     $('#save-metadata-dismiss').addEventListener('click', () => { $('#save-metadata-warning').hidden = true; });
     $('#draft-review-compare').addEventListener('click', () => {
-      const entry = [...this.pendingReview.keys()].find((id) => this.docs.some((doc) => doc.id === id));
+      const entry = this.reviewTarget();
       if (entry) void this.compareDraft(entry);
     });
     $('#draft-review-keep').addEventListener('click', () => {
-      const entry = [...this.pendingReview.keys()].find((id) => this.docs.some((doc) => doc.id === id));
+      const entry = this.reviewTarget();
       if (entry) void this.keepFileVersion(entry);
     });
     window.addEventListener('focus', () => { void this.checkActiveDisk(); });
@@ -4334,7 +4357,7 @@ class WrytroveApp {
     });
     window.addEventListener('beforeunload', (event) => {
       // Desktop close has its own per-document confirmation; avoid a second WebView prompt.
-      if (!desktop && (!this.settings.recovery || this.recoveryBlocked || this.recoveryFailed) && this.docs.some((doc) => this.dirty(doc))) { event.preventDefault(); event.returnValue = ''; }
+      if (!desktop && this.hasUnjournaledChanges()) { event.preventDefault(); event.returnValue = ''; }
       // A recording must not outlive the window, and consent must not survive a reload.
       this.resetDictationConsent();
     });
@@ -4557,7 +4580,7 @@ class WrytroveApp {
       if (this.recoveryOperationBusy) { this.toast('Please wait for the recovery setting to finish updating.'); return; }
       this.closing = true;
       try {
-        if (this.settings.recovery && await this.flushRecovery()) { await window.destroy(); return; }
+        if (this.settings.recovery && await this.flushRecovery() && !this.hasUnjournaledChanges()) { await window.destroy(); return; }
         for (const doc of [...this.docs]) {
           if (this.dirty(doc)) { this.switchDoc(doc.id); if (!(await this.confirmClose(doc))) return; }
         }
