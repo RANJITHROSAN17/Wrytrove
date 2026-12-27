@@ -21,6 +21,10 @@ describe('first-launch samples', () => {
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.nodes[0]).toEqual(expect.objectContaining({ type: 'element', tag: 'h1' }));
   });
+  it('shows where to change syntax highlighting and the interface language', () => {
+    expect(MARKDOWN_SAMPLE).toContain('syntax highlighting');
+    expect(MARKDOWN_SAMPLE).toContain('interface language in Settings');
+  });
   it('does not trigger the sensitive-text heuristic', () => {
     expect(findPotentialSecrets(PYTHON_SAMPLE, MARKDOWN_SAMPLE)).toEqual([]);
   });
