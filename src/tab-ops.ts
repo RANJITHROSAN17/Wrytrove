@@ -44,6 +44,71 @@ export function chooseSplitDocId<T extends { id: string }>(
   return docs[0].id;
 }
 
+/**
+ * Batch 2 (Phase 2): which editor pane a command should act on. Toolbar and menu clicks move
+ * real keyboard focus to the button, so the live `hasFocus` flags alone cannot answer this for
+ * those commands — the last pane that held editor focus is the fallback. Keyboard shortcuts
+ * resolve through the same rule, where the live flags normally decide.
+ */
+export type EditorPane = 'primary' | 'secondary';
+
+export interface CommandPaneInput {
+  splitOpen: boolean;
+  primaryHasFocus: boolean;
+  splitHasFocus: boolean;
+  lastPane: EditorPane;
+}
+
+export function resolveCommandPane(input: CommandPaneInput): EditorPane {
+  if (input.splitOpen && input.splitHasFocus) return 'secondary';
+  if (input.primaryHasFocus) return 'primary';
+  // Neither pane holds focus (a toolbar/menu click is in progress): keep the pane the user was
+  // last typing in, unless the split has since closed.
+  return input.splitOpen ? input.lastPane : 'primary';
+}
+
+/** The document a pane-targeted command acts on: the split document for the secondary pane. */
+export function resolveCommandDocId<T extends { id: string }>(
+  docs: readonly T[],
+  activeId: string,
+  splitDocId: string | null,
+  pane: EditorPane,
+): string {
+  if (pane === 'secondary' && splitDocId && docs.some((doc) => doc.id === splitDocId)) return splitDocId;
+  return activeId;
+}
+
+/**
+ * Batch 2: how a tab's unsaved work is currently protected, for tab/split indicators. `saved`
+ * means the tab matches disk; `held-in-recovery` means a recovery draft for the current text
+ * exists locally; `recovery-unavailable` means recovery should be holding the edits but cannot
+ * (blocked or failed); plain `unsaved` covers recovery being off or the debounce not yet run.
+ */
+export type DocPersistence = 'saved' | 'held-in-recovery' | 'unsaved' | 'recovery-unavailable';
+
+export interface DocPersistenceInput {
+  dirty: boolean;
+  recoveryEnabled: boolean;
+  recoveryBlocked: boolean;
+  recoveryFailed: boolean;
+  /** A recovery draft matching the tab's current text/format is stored. */
+  journaled: boolean;
+}
+
+export function describeDocPersistence(input: DocPersistenceInput): DocPersistence {
+  if (!input.dirty) return 'saved';
+  if (!input.recoveryEnabled) return 'unsaved';
+  if (input.recoveryBlocked || input.recoveryFailed) return 'recovery-unavailable';
+  return input.journaled ? 'held-in-recovery' : 'unsaved';
+}
+
+export const DOC_PERSISTENCE_LABELS: Record<DocPersistence, string> = {
+  saved: 'Saved',
+  'held-in-recovery': 'Held in local recovery',
+  unsaved: 'Unsaved changes',
+  'recovery-unavailable': 'Recovery unavailable — save your work',
+};
+
 export interface CompareSourceInput {
   id: string;
   name: string;

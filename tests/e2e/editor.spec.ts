@@ -365,3 +365,76 @@ test('saving a shared document keeps typing in the focused split', async ({ page
   await page.keyboard.insertText(' continued');
   await expect(page.locator('#editor .cm-content')).toContainText('shared text continued');
 });
+
+// fresh() opens welcome.py as the active tab, so the split pane defaults to quick-notes.md —
+// two different documents, which is what makes the cross-pane assertions below meaningful.
+test('menu format and undo act on the pane last typed in, not the primary', async ({ page }) => {
+  await fresh(page);
+  await page.locator('#split-button').click();
+  const secondary = page.locator('#split-editor .cm-content');
+  const primary = page.locator('#editor .cm-content');
+  await secondary.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' beta');
+  await page.keyboard.down('Shift');
+  for (let i = 0; i < 4; i += 1) await page.keyboard.press('ArrowLeft');
+  await page.keyboard.up('Shift');
+  // Opening the Edit menu blurs both editors; the command must still target the split pane.
+  await page.locator('[data-menu="edit"]').click();
+  await page.locator('[data-menu-panel="edit"] [data-action="bold"]').click();
+  await expect(secondary).toContainText('**beta**');
+  await expect(primary).not.toContainText('beta');
+  await page.locator('[data-menu="edit"]').click();
+  await page.locator('[data-menu-panel="edit"] [data-action="undo"]').click();
+  await expect(secondary).toContainText(' beta');
+  await expect(secondary).not.toContainText('**beta**');
+});
+
+test('the split pane undoes and redoes its own edits without touching the primary', async ({ page }) => {
+  await fresh(page);
+  await page.locator('#split-button').click();
+  const secondary = page.locator('#split-editor .cm-content');
+  const primary = page.locator('#editor .cm-content');
+  await secondary.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' BBB');
+  await page.keyboard.press('Control+z');
+  await expect(secondary).not.toContainText('BBB');
+  // CodeMirror redo: Ctrl+Y on Windows, Ctrl+Shift+Z on Linux/macOS.
+  await page.keyboard.press(process.platform === 'win32' ? 'Control+y' : 'Control+Shift+z');
+  await expect(secondary).toContainText('BBB');
+  await expect(primary).not.toContainText('BBB');
+});
+
+test('primary undo after closing the split undoes primary edits only', async ({ page }) => {
+  await fresh(page);
+  const primary = page.locator('#editor .cm-content');
+  await primary.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' AAA');
+  await page.locator('#split-button').click();
+  const secondary = page.locator('#split-editor .cm-content');
+  await secondary.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' BBB');
+  await page.locator('#split-close').click();
+  await primary.click();
+  await page.keyboard.press('Control+z');
+  await expect(primary).not.toContainText('AAA');
+  await page.getByRole('tab', { name: /quick-notes\.md/ }).click();
+  await expect(primary).toContainText('BBB');
+});
+
+test('split header distinguishes unsaved edits from edits held in local recovery', async ({ page }) => {
+  await fresh(page);
+  await page.locator('#split-button').click();
+  const secondary = page.locator('#split-editor .cm-content');
+  await secondary.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' held');
+  const dirty = page.locator('#split-dirty');
+  await expect(dirty).toBeVisible();
+  await expect.poll(() => dirty.textContent()).toMatch(/recovery/i);
+  const tab = page.locator('.tab', { hasText: 'quick-notes.md' });
+  await expect(tab).toHaveAttribute('data-persistence', 'held-in-recovery');
+});

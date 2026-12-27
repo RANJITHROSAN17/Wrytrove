@@ -40,6 +40,7 @@ import { KeyUnavailableError, type JournalKeyRing } from './recovery-crypto';
 import { nativeJournalKeyProvider } from './journal-key';
 import { clearAllDrafts, commitDraft, deleteDraftAt, deleteDraftsFor, readRecoveryDrafts, updateDraftCursor } from './recovery-journal-store';
 import { draftContentEquals, groupRecoveryDrafts, planHeldRestore, planRecoveryReview } from './recovery-review';
+import { RecoveryCoordinator } from './recovery-coordinator';
 import { buildAccessRows, comparablePath, pathInside, type AccessRow, type PanelFolder } from './access-panel';
 import { LeaseRegistry } from './access-leases';
 import { isAccessRevokedError, listRevokedFolders, restoreFolderAccess, revokeFolderAccess } from './access-revocation';
@@ -49,7 +50,11 @@ import { MARKDOWN_SAMPLE, PYTHON_SAMPLE } from './samples';
 import { icon } from './icons';
 import { makeReviewTarget, reviewTargetIsCurrent, type ReviewTarget } from './change-review';
 import { readWorkspaceFile, type OpenSearchDocument, type WorkspaceFile } from './workspace';
-import { buildCompareSources, chooseSplitDocId, computeCompareView, moveTabStep, reorderTabs, tabsToCloseOthers, tabsToCloseRight, type CompareSourceOption } from './tab-ops';
+import {
+  DOC_PERSISTENCE_LABELS, buildCompareSources, chooseSplitDocId, computeCompareView, describeDocPersistence,
+  moveTabStep, reorderTabs, resolveCommandDocId, resolveCommandPane, tabsToCloseOthers, tabsToCloseRight,
+  type CompareSourceOption, type DocPersistence, type EditorPane,
+} from './tab-ops';
 import { Workbench } from './workbench';
 import { buildToolCatalog, composeToolAnswer, describeToolRequest, parseToolRequest, TOOL_REQUEST_INSTRUCTION, type ToolCatalogEntry } from './mcp-tools';
 import { MarkdownPreview } from './markdown-preview';
@@ -163,27 +168,31 @@ class WrytroveApp {
   private recoveryQuotaExceeded = false;
   private recoveryMetadataSaved = false;
   private partialRecovery = false;
-  private journaledIds = new Set<string>();
-  /** Batch 2: companion (live-edits) journal ids with a stored entry, and their owning tab. */
-  private liveJournaledIds = new Set<string>();
-  private liveJournalOwners = new Map<string, string>();
   /**
-   * Companion entries superseded during a journal pass. They are deleted only after the session
-   * snapshot that supersedes them is durable, never inside the journal pass itself.
+   * Phase 2 Batch 2: journal queue and slot registry live in the coordinator (one owner for
+   * flush ordering and companion bookkeeping); the journal pass and snapshot stay here.
    */
-  private retiredLiveDraftIds = new Set<string>();
-  /** Serialises recovery flushes so an older, slower write can never finish after a newer one. */
-  private recoveryQueueTail: Promise<unknown> = Promise.resolve();
+  private recovery = new RecoveryCoordinator();
   /** Identity of the last written session snapshot, excluding document text. */
   private sessionKey = '';
   private diskChecks = new Map<string, 'changed' | 'unavailable'>();
   /** Tabs whose recovered draft conflicts with the file on disk. The draft is kept until the user resolves it. */
   private pendingReview = new Map<string, { draft: DraftInput; relation: RecoveryRelation }>();
-  private diskCheckSerial = 0;
+  /** Per-document disk-probe serials, so primary and split checks cannot stale each other. */
+  private diskCheckSerials = new Map<string, number>();
+
+  private bumpDiskCheck(docId: string): number {
+    const next = (this.diskCheckSerials.get(docId) ?? 0) + 1;
+    this.diskCheckSerials.set(docId, next);
+    return next;
+  }
   private toastTimer = 0;
   private lastGoalPersisted = '';
   /** Document already warned about, so the "autosave needs a location" toast fires once per tab. */
-  private autosaveNoticeDoc: string | null = null;
+  /** Documents the user was told once that autosave cannot cover (no destination yet). */
+  private autosaveNoticeDocs = new Set<string>();
+  /** Documents edited since the last autosave pass; either pane can add to it (Batch 2). */
+  private autosavePendingDocs = new Set<string>();
   private aiTimer = 0;
   private aiGeneration = 0;
   private aiController: AbortController | null = null;
@@ -243,6 +252,8 @@ class WrytroveApp {
   private splitOpen = false;
   private splitDocId: string | null = null;
   private splitView: EditorView | null = null;
+  /** Last pane that held editor focus; toolbar/menu clicks blur both panes, so commands resolve through this. */
+  private editorFocusPane: EditorPane = 'primary';
   private splitSyncing = false;
   private splitLanguageSerial = 0;
   private splitRenderedVersion = '';
@@ -315,6 +326,7 @@ class WrytroveApp {
           this.docStore.markModified(doc.id);
           this.renderFiles();
           this.scheduleRecovery();
+          if (this.settings.autosave) this.scheduleAutosave(doc.id);
         }
       },
       writeReplacedWorkspaceFile: async (entry, bytes, expectedHash) => {
@@ -446,7 +458,7 @@ class WrytroveApp {
           if (snapshotIds.has(baseId)) continue;
           const live = liveByDoc.get(baseId) ?? null;
           if (!live && snapshotHeld.some((heldDraft) => draftContentEquals(held, heldDraft))) {
-            this.journaledIds.add(held.docId);
+            this.recovery.journaledIds.add(held.docId);
             continue;
           }
           this.docs.push(this.recoveredDoc(held));
@@ -462,7 +474,7 @@ class WrytroveApp {
             doc.journalSeq = held.sequence;
             doc.journalKey = journalKeyOf(held.text, held.encoding, held.lineEnding);
             doc.journalCursor = held.cursor;
-            this.journaledIds.add(doc.id);
+            this.recovery.journaledIds.add(doc.id);
           }
           const live = liveByDoc.get(doc.id);
           if (live) {
@@ -470,8 +482,7 @@ class WrytroveApp {
             doc.liveSeq = live.sequence;
             doc.liveKey = journalKeyOf(live.text, live.encoding, live.lineEnding);
             doc.liveCursor = live.cursor;
-            this.liveJournaledIds.add(live.docId);
-            this.liveJournalOwners.set(live.docId, doc.id);
+            this.recovery.trackLive(live.docId, doc.id);
           }
         }
         if (this.docs.length) {
@@ -510,7 +521,7 @@ class WrytroveApp {
     this.view.focus();
     if (this.recoveryFailed) this.toast('Session recovery is unavailable. Save your work to a file.');
     this.scheduleRecovery();
-    if (desktop) { await this.bindDesktop(); void this.checkActiveDisk(); }
+    if (desktop) { await this.bindDesktop(); this.checkVisibleDisks(); }
     else this.bindBrowserDrop();
   }
 
@@ -570,6 +581,24 @@ class WrytroveApp {
     return !doc.state.doc.eq(doc.savedDoc) || doc.encoding !== doc.savedEncoding || doc.lineEnding !== doc.savedLineEnding;
   }
 
+  /** True when a recovery draft matching the tab's current text/format is already stored. */
+  private docJournaled(doc: Doc): boolean {
+    if (!this.dirty(doc)) return false;
+    const key = journalKeyOf(doc.state.doc.toString(), doc.encoding, doc.lineEnding);
+    return this.pendingReview.has(doc.id) ? doc.liveKey === key : doc.journalKey === key;
+  }
+
+  /** Batch 2: saved-to-disk vs held-in-recovery vs not-yet-held, for tab and split indicators. */
+  private docPersistence(doc: Doc): DocPersistence {
+    return describeDocPersistence({
+      dirty: this.dirty(doc),
+      recoveryEnabled: this.settings.recovery,
+      recoveryBlocked: this.recoveryBlocked,
+      recoveryFailed: this.recoveryFailed,
+      journaled: this.docJournaled(doc),
+    });
+  }
+
   private async refreshCleanRestoredFiles(): Promise<void> {
     // A clean restored tab should show current disk contents, not a stale recovery copy.
     // Dirty tabs retain their drafts and their old hash for the save-time conflict check.
@@ -603,6 +632,7 @@ class WrytroveApp {
 
   private onEditorUpdate(update: ViewUpdate): void {
     if (!this.docs.length || !this.activeId) return;
+    if (update.focusChanged && this.view.hasFocus) this.editorFocusPane = 'primary';
     const doc = this.active;
     doc.state = update.state;
     if (update.docChanged) {
@@ -625,7 +655,7 @@ class WrytroveApp {
       this.updateMarkdownPreview();
       this.scheduleTypewriterScroll();
       this.scheduleRecovery();
-      if (this.settings.autosave) this.scheduleAutosave();
+      if (this.settings.autosave) this.scheduleAutosave(doc.id);
       this.scheduleStats();
       this.cancelAi();
       this.renderAiStatus();
@@ -680,44 +710,56 @@ class WrytroveApp {
   }
 
   /**
-   * Debounce an autosave of the active document.
+   * Debounce an autosave pass over every document edited since the last pass.
    *
-   * Only the active tab is considered: a background tab cannot change while the user types, so it
-   * has nothing new to write, and writing tabs the user is not looking at would make an editor feel
-   * unpredictable. `saveDoc` is re-entrancy guarded, and `shouldAutosave` answers every case that
-   * needs a decision first.
+   * Batch 2: edits can now arrive in either pane, so the edited document is named explicitly
+   * instead of assuming the active tab. A pass re-checks each document with `shouldAutosave`
+   * at fire time; `saveDoc` is re-entrancy guarded per document.
    */
-  private scheduleAutosave(): void {
+  private scheduleAutosave(docId?: string): void {
+    if (docId) this.autosavePendingDocs.add(docId);
+    else if (this.activeId) this.autosavePendingDocs.add(this.activeId);
     window.clearTimeout(this.autosaveTimer);
     if (!this.settings.autosave) return;
     this.autosaveTimer = window.setTimeout(() => { void this.runAutosave(); }, AUTOSAVE_DELAY_MS);
   }
 
   private async runAutosave(): Promise<void> {
-    const doc = this.active;
-    if (!doc || !this.settings.autosave) return;
-    const state = {
-      refKind: doc.ref?.kind ?? null,
-      dirty: this.dirty(doc),
-      saving: doc.saving,
-      mixedLineEndings: doc.mixedLineEndings,
-      chars: doc.state.doc.length,
-      // The tab already noticed an external edit. saveDoc would answer that with a modal, which a
-      // timer must never do; leave the tab dirty and let the user's own save ask the question.
-      diskChanged: this.diskChecks.get(doc.id) === 'changed',
-    } as const;
-    const decision = shouldAutosave(state);
-    if (!decision.save) {
-      // Tell the user once, per document, that autosave is not going to cover this buffer — silence
-      // here is what makes people lose work believing autosave had them covered.
-      if (autosaveNeedsDestination(state) && this.autosaveNoticeDoc !== doc.id) {
-        this.autosaveNoticeDoc = doc.id;
-        this.toast('Autosave needs a location. Save this page once and it will be saved automatically after that.');
-      }
+    if (!this.settings.autosave) {
+      this.autosavePendingDocs.clear();
       return;
     }
-    if (await this.saveDoc(doc, false, true)) this.renderAiStatus();
-    else this.toast('Autosave could not write this file. Your changes are still here.');
+    const pending = [...this.autosavePendingDocs];
+    this.autosavePendingDocs.clear();
+    for (const id of pending) {
+      const doc = this.docs.find((item) => item.id === id);
+      if (!doc) continue;
+      const state = {
+        refKind: doc.ref?.kind ?? null,
+        dirty: this.dirty(doc),
+        saving: doc.saving,
+        mixedLineEndings: doc.mixedLineEndings,
+        chars: doc.state.doc.length,
+        // The tab already noticed an external edit. saveDoc would answer that with a modal, which a
+        // timer must never do; leave the tab dirty and let the user's own save ask the question.
+        diskChanged: this.diskChecks.get(doc.id) === 'changed',
+      } as const;
+      const decision = shouldAutosave(state);
+      if (!decision.save) {
+        // Tell the user once, per document, that autosave is not going to cover this buffer — silence
+        // here is what makes people lose work believing autosave had them covered.
+        if (autosaveNeedsDestination(state) && !this.autosaveNoticeDocs.has(doc.id)) {
+          this.autosaveNoticeDocs.add(doc.id);
+          this.toast('Autosave needs a location. Save this page once and it will be saved automatically after that.');
+        }
+        continue;
+      }
+      if (await this.saveDoc(doc, false, true)) {
+        this.renderAiStatus();
+        // Edited again while the write was in flight: queue another pass rather than dropping it.
+        if (this.dirty(doc)) this.scheduleAutosave(doc.id);
+      } else this.toast('Autosave could not write this file. Your changes are still here.');
+    }
   }
 
   private scheduleRecovery(): void {
@@ -787,13 +829,6 @@ class WrytroveApp {
     });
   }
 
-  /** Run one recovery operation after every previously queued one, never concurrently. */
-  private enqueueRecovery<T>(operation: () => Promise<T>): Promise<T> {
-    const run = this.recoveryQueueTail.then(operation, operation);
-    this.recoveryQueueTail = run.catch(() => undefined);
-    return run;
-  }
-
   /** Everything a journal pass captures for one tab; compared before/after each awaited write. */
   private journalSignature(doc: Doc): string {
     return [
@@ -802,35 +837,6 @@ class WrytroveApp {
       journalKeyOf(doc.state.doc.toString(), doc.encoding, doc.lineEnding),
       doc.state.selection.main.head,
     ].join('\u0000');
-  }
-
-  /**
-   * Mark a tab's live-companion entry superseded. The entry is deleted by the flush that owns
-   * this pass, after its snapshot is durable — deleting it here could destroy the only copy of
-   * the live edits if the process dies between the journal pass and the snapshot write.
-   */
-  private retireLiveDraft(doc: Doc): boolean {
-    const liveId = doc.liveJournalId;
-    if (!liveId || !this.liveJournaledIds.has(liveId)) return false;
-    this.retiredLiveDraftIds.add(liveId);
-    doc.liveJournalId = null;
-    doc.liveSeq = -1;
-    doc.liveKey = null;
-    doc.liveCursor = null;
-    return true;
-  }
-
-  private async deleteRetiredLiveDrafts(): Promise<void> {
-    for (const liveId of [...this.retiredLiveDraftIds]) {
-      try {
-        await deleteDraftsFor(liveId);
-        this.retiredLiveDraftIds.delete(liveId);
-        this.liveJournaledIds.delete(liveId);
-        this.liveJournalOwners.delete(liveId);
-      } catch {
-        // Keep the id queued for the next flush; startup grouping tolerates the orphan meanwhile.
-      }
-    }
   }
 
   /**
@@ -847,7 +853,7 @@ class WrytroveApp {
       // A draft under review is kept until the user resolves it. Edits typed on the visible
       // file-version tab are newer work and get their own companion entry, so an abrupt kill
       // preserves both versions instead of only the one the snapshot happened to capture.
-      if (!this.dirty(doc)) return { textChanged: this.retireLiveDraft(doc), quotaExceeded: null };
+      if (!this.dirty(doc)) return { textChanged: this.recovery.retireLive(doc), quotaExceeded: null };
       if (doc.liveKey === key) {
         if (doc.liveSeq >= 0 && doc.liveJournalId && doc.liveCursor !== cursor) {
           const moved = await updateDraftCursor(doc.liveJournalId, doc.liveSeq, cursor, keyRing);
@@ -865,16 +871,14 @@ class WrytroveApp {
       if (!result.saved) {
         if (result.lastCompleteSequence !== null) {
           if (result.lastCompleteSequence > doc.liveSeq) doc.liveSeq = result.lastCompleteSequence;
-          this.liveJournaledIds.add(liveId);
-          this.liveJournalOwners.set(liveId, doc.id);
+          this.recovery.trackLive(liveId, doc.id);
         }
         return { textChanged: true, quotaExceeded: result.quotaExceeded };
       }
       doc.liveSeq = sequence;
       doc.liveKey = key;
       doc.liveCursor = cursor;
-      this.liveJournaledIds.add(liveId);
-      this.liveJournalOwners.set(liveId, doc.id);
+      this.recovery.trackLive(liveId, doc.id);
       return { textChanged: true, quotaExceeded: null };
     }
     if (!this.dirty(doc)) {
@@ -883,10 +887,10 @@ class WrytroveApp {
         await deleteDraftsFor(doc.id);
         doc.journalKey = null;
         doc.journalCursor = null;
-        this.journaledIds.delete(doc.id);
+        this.recovery.journaledIds.delete(doc.id);
         textChanged = true;
       }
-      if (this.retireLiveDraft(doc)) textChanged = true;
+      if (this.recovery.retireLive(doc)) textChanged = true;
       return { textChanged, quotaExceeded: null };
     }
     if (doc.journalKey === key) {
@@ -896,7 +900,7 @@ class WrytroveApp {
         const moved = await updateDraftCursor(doc.id, doc.journalSeq, cursor, keyRing);
         doc.journalCursor = moved ? cursor : null;
       }
-      return { textChanged: this.retireLiveDraft(doc), quotaExceeded: null };
+      return { textChanged: this.recovery.retireLive(doc), quotaExceeded: null };
     }
     const sequence = nextJournalSequence(doc.journalSeq, Date.now());
     const result = await commitDraft({
@@ -910,9 +914,9 @@ class WrytroveApp {
     doc.journalSeq = sequence;
     doc.journalKey = key;
     doc.journalCursor = cursor;
-    this.journaledIds.add(doc.id);
+    this.recovery.journaledIds.add(doc.id);
     // The main slot now carries this text durably, so any companion entry is superseded.
-    this.retireLiveDraft(doc);
+    this.recovery.retireLive(doc);
     return { textChanged: true, quotaExceeded: null };
   }
 
@@ -932,18 +936,16 @@ class WrytroveApp {
     // caret leaves the session snapshot valid, so the caller can skip rewriting it.
     let textChanged = false;
     let failure: { quotaExceeded: boolean } | null = null;
-    for (const id of [...this.journaledIds]) {
+    for (const id of [...this.recovery.journaledIds]) {
       if (open.has(id)) continue;
       await deleteDraftsFor(id);
-      this.journaledIds.delete(id);
+      this.recovery.journaledIds.delete(id);
       textChanged = true;
     }
-    for (const [liveId, baseId] of [...this.liveJournalOwners]) {
+    for (const [liveId, baseId] of [...this.recovery.liveJournalOwners]) {
       if (open.has(baseId)) continue;
       await deleteDraftsFor(liveId);
-      this.liveJournalOwners.delete(liveId);
-      this.liveJournaledIds.delete(liveId);
-      this.retiredLiveDraftIds.delete(liveId);
+      this.recovery.forgetLive(liveId);
       textChanged = true;
     }
     for (const doc of this.docs) {
@@ -967,7 +969,7 @@ class WrytroveApp {
   }
 
   private flushRecovery(): Promise<boolean> {
-    return this.enqueueRecovery(() => this.flushRecoveryOnce());
+    return this.recovery.enqueue(() => this.flushRecoveryOnce());
   }
 
   private async flushRecoveryOnce(): Promise<boolean> {
@@ -981,7 +983,7 @@ class WrytroveApp {
       if (!journal.saved) {
         if (!this.recoveryFailed) this.toast('Could not save a recovery draft. Save your work to a file.');
         this.recoveryFailed = true; this.recoveryQuotaExceeded = journal.quotaExceeded; this.recoveryMetadataSaved = false;
-        this.renderRecoveryStatus(); this.renderStorageWarning();
+        this.renderRecoveryStatus(); this.renderStorageWarning(); this.renderFiles(); this.renderSplitHeader();
         return false;
       }
       // The snapshot repeats every open document's text. When neither the text (journal) nor the
@@ -990,20 +992,23 @@ class WrytroveApp {
       if (!journal.textChanged && snapshotKey === this.sessionKey) {
         // The durable snapshot already describes this state, so superseded companions are safe
         // to remove even when no snapshot rewrite was needed this flush.
-        await this.deleteRetiredLiveDrafts();
+        await this.recovery.deleteRetiredLive((liveId) => deleteDraftsFor(liveId));
+        if (journal.textChanged) { this.renderFiles(); this.renderSplitHeader(); }
         return true;
       }
       const result = await saveSession(this.snapshot());
       if (result.saved) {
         this.sessionKey = snapshotKey;
         // Only now is the snapshot that supersedes companion entries durable.
-        await this.deleteRetiredLiveDrafts();
+        await this.recovery.deleteRetiredLive((liveId) => deleteDraftsFor(liveId));
       }
       if (!result.saved && !this.recoveryFailed) this.toast('Could not save a local recovery copy. Save your work to a file.');
       this.recoveryFailed = !result.saved;
       this.recoveryQuotaExceeded = result.quotaExceeded;
       this.recoveryMetadataSaved = result.metadataSaved;
       this.renderRecoveryStatus(); this.renderStorageWarning();
+      // A successful pass may just have journaled the current text: refresh saved-vs-held indicators.
+      if (journal.textChanged || !result.saved) { this.renderFiles(); this.renderSplitHeader(); }
       return result.saved;
     } catch {
       if (!this.recoveryFailed) this.toast('Could not save a local recovery copy. Save your work to a file.');
@@ -1013,18 +1018,39 @@ class WrytroveApp {
     }
   }
 
-  private async checkActiveDisk(): Promise<void> {
-    const serial = ++this.diskCheckSerial;
-    if (!desktop || !this.view || !this.activeId) return;
-    const doc = this.active;
+  /**
+   * Batch 2: probe one document's file for external changes. Used for both panes, so a file
+   * open in the secondary pane gets the same early warning (and autosave suppression) as the
+   * primary. The save-time hash check in `saveDoc` remains the authoritative conflict gate.
+   */
+  private async checkDiskFor(doc: Doc): Promise<void> {
+    const serial = this.bumpDiskCheck(doc.id);
+    if (!desktop || !this.view) return;
     if (doc.ref?.kind !== 'native' || doc.saving) { this.renderDiskChange(); return; }
     const path = doc.ref.path, hash = doc.hash, identity = doc.ref.identity, version = doc.ref.version;
     // The version probe is a metadata comparison; only a mismatch costs a full read and hash.
     const result = await checkNativeFileChange(path, hash, identity, version);
-    if (serial !== this.diskCheckSerial || this.activeId !== doc.id || doc.ref?.kind !== 'native' || doc.ref.path !== path || doc.ref.identity !== identity || doc.ref.version !== version || doc.hash !== hash || doc.saving) return;
+    if (this.diskCheckSerials.get(doc.id) !== serial || !this.docs.includes(doc)
+      || doc.ref?.kind !== 'native' || doc.ref.path !== path || doc.ref.identity !== identity
+      || doc.ref.version !== version || doc.hash !== hash || doc.saving) return;
     if (result === 'unchanged') this.diskChecks.delete(doc.id);
     else this.diskChecks.set(doc.id, result);
     this.renderDiskChange();
+  }
+
+  private checkActiveDisk(): void {
+    if (this.activeId) void this.checkDiskFor(this.active);
+  }
+
+  private checkSplitDisk(): void {
+    if (!this.splitOpen || !this.splitDocId || this.splitDocId === this.activeId) return;
+    const doc = this.docs.find((item) => item.id === this.splitDocId);
+    if (doc) void this.checkDiskFor(doc);
+  }
+
+  private checkVisibleDisks(): void {
+    this.checkActiveDisk();
+    this.checkSplitDisk();
   }
 
   private renderDiskChange(): void {
@@ -1034,19 +1060,39 @@ class WrytroveApp {
     const reload = $<HTMLButtonElement>('#disk-change-reload');
     banner.hidden = !status;
     reload.hidden = status !== 'changed' || !doc || this.dirty(doc);
+    if (doc && status) {
+      $('#disk-change-message').textContent = status === 'unavailable'
+        ? `Cannot check “${doc.name}” on disk. Your editor text is unchanged; save will still check for conflicts.`
+        : this.dirty(doc)
+          ? `“${doc.name}” changed on disk. Your unsaved edits are preserved; save a copy or review the conflict when saving.`
+          : `“${doc.name}” changed on disk. Reload to see the latest contents.`;
+    }
+    this.renderSplitDiskChange();
+  }
+
+  /** Batch 2: the secondary pane's own external-change notice, shown in its header. */
+  private renderSplitDiskChange(): void {
+    const warning = document.getElementById('split-disk-warning');
+    if (!warning) return;
+    const doc = this.splitOpen && this.splitDocId && this.splitDocId !== this.activeId
+      ? this.docs.find((item) => item.id === this.splitDocId)
+      : undefined;
+    const status = doc && this.diskChecks.get(doc.id);
+    warning.hidden = !status;
     if (!doc || !status) return;
-    $('#disk-change-message').textContent = status === 'unavailable'
-      ? `Cannot check “${doc.name}” on disk. Your editor text is unchanged; save will still check for conflicts.`
+    warning.textContent = status === 'unavailable'
+      ? `Cannot check “${doc.name}” on disk`
       : this.dirty(doc)
-        ? `“${doc.name}” changed on disk. Your unsaved edits are preserved; save a copy or review the conflict when saving.`
-        : `“${doc.name}” changed on disk. Reload to see the latest contents.`;
+        ? `“${doc.name}” changed on disk — edits preserved; saving will ask`
+        : `“${doc.name}” changed on disk`;
+    warning.title = `${doc.name} changed on disk. Saving this pane’s document will ask before overwriting.`;
   }
 
   private async reloadActiveFromDisk(): Promise<void> {
     const doc = this.active;
     if (doc.ref?.kind !== 'native' || this.dirty(doc) || doc.saving || this.diskChecks.get(doc.id) !== 'changed') return;
     const path = doc.ref.path, revision = doc.revision, oldHash = doc.hash;
-    ++this.diskCheckSerial;
+    this.bumpDiskCheck(doc.id);
     try {
       // Read again on click; the disk may have changed since the notification.
       const file = await readNative(path);
@@ -1103,6 +1149,7 @@ class WrytroveApp {
   private switchDoc(id: string): void {
     if (id === this.activeId) { this.view.focus(); return; }
     const next = this.docs.find((doc) => doc.id === id); if (!next) return;
+    const previousId = this.activeId;
     this.cancelAi(); clearGhost(this.view);
     this.activeId = id;
     if (this.dictation?.getStatus() === 'listening' || this.dictation?.getStatus() === 'starting') {
@@ -1118,9 +1165,9 @@ class WrytroveApp {
     this.scheduleRecovery();
     // Switching away from a dirty tab is a natural save point: the user has stopped typing in it,
     // and waiting for the idle timer would leave it dirty behind a tab they can no longer see.
-    if (this.settings.autosave) this.scheduleAutosave();
+    if (this.settings.autosave && previousId) this.scheduleAutosave(previousId);
     this.view.focus();
-    void this.checkActiveDisk();
+    this.checkVisibleDisks();
   }
 
   private newFile(): void {
@@ -1347,7 +1394,7 @@ class WrytroveApp {
         // marking it clean here is what let a stale entry suppress the next conflict.
         storeStayedDirty = true;
       }
-      this.diskChecks.delete(doc.id); ++this.diskCheckSerial;
+      this.diskChecks.delete(doc.id); this.bumpDiskCheck(doc.id);
       if (target.ref.kind === 'native') this.recordRecent(target.ref.path);
       doc.savedDoc = textAtSave; doc.savedEncoding = encodingAtSave; doc.savedLineEnding = endingAtSave; doc.mixedLineEndings = false;
       this.renderAll(); if (doc.id === this.activeId) void this.applyLanguage();
@@ -1430,7 +1477,7 @@ class WrytroveApp {
   private async closeDoc(id: string): Promise<boolean> {
     const doc = this.docs.find((item) => item.id === id); if (!doc || !(await this.confirmClose(doc))) return false;
     const index = this.docs.indexOf(doc); const wasActive = doc.id === this.activeId;
-    this.docs.splice(index, 1); this.docStore.close(doc.id); this.diskChecks.delete(doc.id); ++this.diskCheckSerial;
+    this.docs.splice(index, 1); this.docStore.close(doc.id); this.diskChecks.delete(doc.id); this.bumpDiskCheck(doc.id);
     this.pendingReview.delete(doc.id);
     if (this.lastStatsKey.startsWith(`${doc.id}:`)) this.lastStatsKey = '';
     if (this.minimapCache?.key.startsWith(`${doc.id}:`)) this.minimapCache = null;
@@ -1442,7 +1489,7 @@ class WrytroveApp {
       if (this.findOpen) { openSearchPanel(this.view); this.updateSearchQuery(); }
       void this.applyLanguage(); this.view.focus();
     }
-    this.renderAll(); this.scheduleRecovery(); void this.checkActiveDisk();
+    this.renderAll(); this.scheduleRecovery(); this.checkVisibleDisks();
     return true;
   }
 
@@ -1508,21 +1555,23 @@ class WrytroveApp {
       const labelCount = (labelCounts.get(labelKey) || 0) + 1; labelCounts.set(labelKey, labelCount);
       if (labelCount > 1) displayName += ` (${labelCount})`;
       const active = doc.id === this.activeId, dirty = this.dirty(doc);
+      const persistence = this.docPersistence(doc);
       const tab = el('div', `tab${active ? ' active' : ''}`);
       tab.setAttribute('role', 'tab'); tab.setAttribute('aria-selected', String(active)); tab.tabIndex = active ? 0 : -1;
-      tab.title = fullPath || `${doc.name}${doc.sample ? ' (example)' : ''}`;
+      tab.title = `${fullPath || `${doc.name}${doc.sample ? ' (example)' : ''}`}${dirty ? ` — ${DOC_PERSISTENCE_LABELS[persistence]}` : ''}`;
       tab.dataset.docId = doc.id;
       tab.dataset.dirty = String(dirty);
+      tab.dataset.persistence = persistence;
       tab.draggable = this.docs.length > 1;
       tab.append(this.fileBadge(doc.name));
       const tabName = el('span', 'tab-name'); tabName.textContent = displayName; tab.append(tabName);
       if (dirty) {
         const dot = el('span', 'dirty-dot');
-        dot.title = 'Unsaved changes';
+        dot.title = DOC_PERSISTENCE_LABELS[persistence];
         dot.setAttribute('aria-hidden', 'true');
         tab.append(dot);
         const sr = el('span', 'sr-only');
-        sr.textContent = `, ${dirtyCue.ariaLabelSuffix}`;
+        sr.textContent = `, ${dirtyCue.ariaLabelSuffix}${persistence === 'held-in-recovery' ? ' (held in local recovery)' : persistence === 'recovery-unavailable' ? ' (recovery unavailable)' : ''}`;
         tab.append(sr);
       }
       const close = el('button', 'tab-close'); close.type = 'button'; setIcon(close, 'close', 13); close.setAttribute('aria-label', `Close ${doc.name}`); close.title = `Close ${doc.name}`;
@@ -2127,44 +2176,46 @@ class WrytroveApp {
 
   /* Markdown editing commands -------------------------------------------------------------- */
 
-  private applyTextEdit(edit: TextEdit | null): void {
+  private applyTextEdit(edit: TextEdit | null, view: EditorView = this.view): void {
     if (!edit) { this.toast('That command does not apply here.'); return; }
-    this.view.dispatch({
+    view.dispatch({
       changes: { from: edit.from, to: edit.to, insert: edit.insert },
       selection: { anchor: edit.selection.from, head: edit.selection.to },
       scrollIntoView: true,
       userEvent: 'input.format',
     });
-    this.view.focus();
+    view.focus();
   }
 
-  private runFormat(action: string): void {
-    if (!this.view) return;
-    const text = this.view.state.doc.toString();
-    const span = { from: this.view.state.selection.main.from, to: this.view.state.selection.main.to };
+  private runFormat(action: string, pane: EditorPane = this.focusedPane()): void {
+    const view = this.commandView(pane);
+    if (!view) return;
+    const text = view.state.doc.toString();
+    const span = { from: view.state.selection.main.from, to: view.state.selection.main.to };
+    const apply = (edit: TextEdit | null): void => this.applyTextEdit(edit, view);
     switch (action) {
-      case 'bold': this.applyTextEdit(toggleBold(text, span)); return;
-      case 'italic': this.applyTextEdit(toggleItalic(text, span)); return;
-      case 'code': this.applyTextEdit(toggleInlineCode(text, span)); return;
-      case 'strike': this.applyTextEdit(toggleStrikethrough(text, span)); return;
-      case 'link': this.applyTextEdit(wrapLink(text, span)); return;
-      case 'quote': this.applyTextEdit(toggleQuote(text, span)); return;
-      case 'bullets': this.applyTextEdit(toggleBulletList(text, span)); return;
-      case 'numbers': this.applyTextEdit(toggleNumberedList(text, span)); return;
-      case 'tasks': this.applyTextEdit(toggleTaskList(text, span)); return;
-      case 'code-block': this.applyTextEdit(wrapCodeBlock(text, span)); return;
+      case 'bold': apply(toggleBold(text, span)); return;
+      case 'italic': apply(toggleItalic(text, span)); return;
+      case 'code': apply(toggleInlineCode(text, span)); return;
+      case 'strike': apply(toggleStrikethrough(text, span)); return;
+      case 'link': apply(wrapLink(text, span)); return;
+      case 'quote': apply(toggleQuote(text, span)); return;
+      case 'bullets': apply(toggleBulletList(text, span)); return;
+      case 'numbers': apply(toggleNumberedList(text, span)); return;
+      case 'tasks': apply(toggleTaskList(text, span)); return;
+      case 'code-block': apply(wrapCodeBlock(text, span)); return;
       case 'smart-typography': {
         const selected = text.slice(span.from, span.to);
         if (!selected) { this.toast('Select text to convert its quotes and dashes.'); return; }
         const converted = applySmartTypography(selected);
         if (converted === selected) { this.toast('Nothing to convert in the selection.'); return; }
-        this.applyTextEdit({ from: span.from, to: span.to, insert: converted, selection: span });
+        apply({ from: span.from, to: span.to, insert: converted, selection: span });
         return;
       }
-      case 'heading': this.applyTextEdit(toggleHeading(text, span)); return;
+      case 'heading': apply(toggleHeading(text, span)); return;
       default:
-        if (action.startsWith('heading-')) this.applyTextEdit(toggleHeading(text, span, Number(action.slice(-1))));
-        else if (action.startsWith('line-')) this.applyTextEdit(applyLineOperation(text, span, action.slice(5) as LineOperation));
+        if (action.startsWith('heading-')) apply(toggleHeading(text, span, Number(action.slice(-1))));
+        else if (action.startsWith('line-')) apply(applyLineOperation(text, span, action.slice(5) as LineOperation));
     }
   }
 
@@ -2481,7 +2532,7 @@ class WrytroveApp {
     // Journal the copy first, while the original draft is still held, so no crash window loses the text.
     // Success is judged on the copy itself: an unrelated tab failing this flush must not make the
     // user retry (and risk a duplicate) when the copy is already durably journaled.
-    await this.enqueueRecovery(() => this.writeJournal());
+    await this.recovery.enqueue(() => this.writeJournal());
     const copyJournaled = !this.dirty(copy)
       || copy.journalKey === journalKeyOf(copy.state.doc.toString(), copy.encoding, copy.lineEnding);
     if (!copyJournaled) {
@@ -2493,7 +2544,7 @@ class WrytroveApp {
     }
     this.pendingReview.delete(id);
     await deleteDraftsFor(id);
-    this.journaledIds.delete(id);
+    this.recovery.journaledIds.delete(id);
     doc.journalKey = null;
     doc.journalCursor = null;
     this.switchDoc(copy.id);
@@ -2513,7 +2564,7 @@ class WrytroveApp {
     if (choice !== 'discard') return;
     const heldSequence = held.draft.sequence;
     this.pendingReview.delete(id);
-    this.journaledIds.delete(id);
+    this.recovery.journaledIds.delete(id);
     doc.journalKey = null;
     doc.journalCursor = null;
     // Flush first: live edits are committed under the tab's own id and the snapshot lands before
@@ -3089,26 +3140,55 @@ class WrytroveApp {
     const dialog = $<HTMLDialogElement>(`#${id}`); if (!dialog.open) dialog.showModal();
   }
 
-  private async handleAction(action: string): Promise<void> {
-    this.closeMenus();
-    if (await this.workbench.action(action)) return;
-    await this.dispatchAction(action);
+  /**
+   * Batch 2: the pane a command should act on. Live focus flags decide while typing; a toolbar
+   * or menu click has already blurred both editors, so the last typing pane decides there.
+   * Always resolve this BEFORE `closeMenus()`, which itself moves focus to the primary editor.
+   */
+  private focusedPane(): EditorPane {
+    return resolveCommandPane({
+      splitOpen: this.splitOpen,
+      primaryHasFocus: !!this.view?.hasFocus,
+      splitHasFocus: !!this.splitView?.hasFocus,
+      lastPane: this.editorFocusPane,
+    });
   }
 
-  private async dispatchAction(action: string): Promise<void> {
+  private commandDoc(pane: EditorPane): Doc {
+    const id = resolveCommandDocId(this.docs, this.activeId, this.splitDocId, pane);
+    return this.docs.find((doc) => doc.id === id) ?? this.active;
+  }
+
+  private commandView(pane: EditorPane): EditorView {
+    return pane === 'secondary' && this.splitView ? this.splitView : this.view;
+  }
+
+  private async handleAction(action: string): Promise<void> {
+    const pane = this.focusedPane();
+    this.closeMenus();
+    if (await this.workbench.action(action)) return;
+    await this.dispatchAction(action, pane);
+  }
+
+  private async dispatchAction(action: string, pane: EditorPane = this.focusedPane()): Promise<void> {
     switch (action) {
       case 'new': this.newFile(); break;
       case 'open': await this.openFiles(); break;
-      case 'save': await this.saveDoc(this.active); break;
-      case 'save-as': await this.saveDoc(this.active, true); break;
-      case 'print-export': this.openExportDialog(); break;
-      case 'close': await this.closeDoc(this.activeId); break;
-      case 'undo': undo(this.view); this.view.focus(); break;
-      case 'redo': redo(this.view); this.view.focus(); break;
-      case 'select-all': selectAll(this.view); this.view.focus(); break;
+      case 'save':
+      case 'save-as': {
+        await this.saveDoc(this.commandDoc(pane), action === 'save-as');
+        // Return focus to the pane the command came from; saveDoc only refocuses the primary.
+        if (pane === 'secondary') this.splitView?.focus();
+        break;
+      }
+      case 'print-export': this.openExportDialog(this.commandDoc(pane).id); break;
+      case 'close': await this.closeDoc(this.commandDoc(pane).id); break;
+      case 'undo': { const target = this.commandView(pane); undo(target); target.focus(); break; }
+      case 'redo': { const target = this.commandView(pane); redo(target); target.focus(); break; }
+      case 'select-all': { const target = this.commandView(pane); selectAll(target); target.focus(); break; }
       case 'find': this.showFind(false); break;
       case 'replace': this.showFind(true); break;
-      case 'compare-files': this.openCompareDialog(); break;
+      case 'compare-files': this.openCompareDialog(this.commandDoc(pane).id); break;
       case 'close-other-tabs': await this.closeOtherDocs(this.activeId); break;
       case 'close-tabs-right': await this.closeDocsToRight(this.activeId); break;
       case 'move-tab-left': this.moveDoc(this.activeId, -1); break;
@@ -3124,14 +3204,14 @@ class WrytroveApp {
       case 'ai': this.toggleAiPanel(); break;
       case 'about': await this.confirm('A little space for big ideas.', `Wrytrove ${__APP_VERSION__} is an open-source text and code editor. Your files stay yours. This is an early preview; save important work regularly.`, [{ id: 'ok', label: 'Sounds good', style: 'primary' }], 'ABOUT WRYTROVE'); break;
       case 'bold': case 'italic': case 'code': case 'strike': case 'link': case 'quote': case 'bullets': case 'numbers': case 'tasks': case 'code-block': case 'smart-typography': case 'heading':
-        this.runFormat(action); break;
+        this.runFormat(action, pane); break;
       case 'line-duplicate':
       case 'line-delete':
       case 'line-sort':
       case 'line-sort-desc':
       case 'line-trim-trailing':
       case 'line-join':
-        this.runFormat(action); break;
+        this.runFormat(action, pane); break;
       case 'quick-capture': this.openCapture(); break;
       case 'daily-note': this.openDailyNote(); break;
       case 'new-template': this.openTemplateDialog('template'); break;
@@ -3297,6 +3377,7 @@ class WrytroveApp {
     if (!this.splitOpen) return;
     this.splitOpen = false;
     this.splitDocId = null;
+    this.editorFocusPane = 'primary';
     this.splitRenderedVersion = '';
     ++this.splitLanguageSerial;
     this.splitView?.destroy();
@@ -3312,11 +3393,15 @@ class WrytroveApp {
     if (this.splitSyncing || !this.splitOpen || !this.splitView || !this.splitDocId) return;
     const doc = this.docs.find((item) => item.id === this.splitDocId);
     if (!doc) return;
+    if (update.focusChanged && this.splitView?.hasFocus) this.editorFocusPane = 'secondary';
     if (doc.id === this.activeId) {
       if (update.docChanged) {
         this.splitSyncing = true;
         try {
-          this.view.dispatch({ changes: update.changes });
+          // Pane-local history (Batch 2): primary edits already reach the split with
+          // addToHistory.of(false); mirror that here so secondary undo/redo cannot pollute
+          // the primary pane's history or clear its redo stack.
+          this.view.dispatch({ changes: update.changes, annotations: Transaction.addToHistory.of(false) });
           this.splitRenderedVersion = `${doc.id}:${doc.revision}`;
         } finally { this.splitSyncing = false; }
       }
@@ -3324,10 +3409,21 @@ class WrytroveApp {
     }
     // Keep the primary state's listener, undo history and accessibility label. Installing
     // the secondary state here makes future primary edits stop tracking after split close.
+    // Normal edits forward their userEvent so the document's own history groups them the way
+    // the secondary pane did. An undo/redo in the secondary pane instead reaches the document
+    // state as an external change (addToHistory.of(false)): the split pane owns that undo, and
+    // mapping the document history through it keeps earlier primary undos valid after the
+    // document is promoted back to the primary pane.
     if (update.docChanged || update.selectionSet) {
+      const userEvent = update.transactions[0]?.annotation(Transaction.userEvent);
+      const paneHistoryEvent = userEvent === 'undo' || userEvent === 'redo'
+        || userEvent === 'select.undo' || userEvent === 'select.redo';
       doc.state = doc.state.update({
         changes: update.changes,
         selection: update.state.selection,
+        annotations: paneHistoryEvent
+          ? [Transaction.addToHistory.of(false), Transaction.userEvent.of(userEvent!)]
+          : userEvent ? Transaction.userEvent.of(userEvent) : undefined,
       }).state;
     }
     if (update.docChanged) {
@@ -3337,6 +3433,7 @@ class WrytroveApp {
       this.renderFiles();
       this.renderSplitHeader();
       this.scheduleRecovery();
+      if (this.settings.autosave) this.scheduleAutosave(doc.id);
     }
   }
 
@@ -3385,7 +3482,13 @@ class WrytroveApp {
       select.value = this.splitDocId;
     }
     const splitDoc = this.docs.find((doc) => doc.id === this.splitDocId) || null;
-    $('#split-dirty').hidden = !splitDoc || !this.dirty(splitDoc);
+    const splitDirty = $('#split-dirty');
+    const splitPersistence = splitDoc ? this.docPersistence(splitDoc) : 'saved';
+    splitDirty.hidden = !splitDoc || !this.dirty(splitDoc);
+    splitDirty.textContent = DOC_PERSISTENCE_LABELS[splitPersistence];
+    splitDirty.title = DOC_PERSISTENCE_LABELS[splitPersistence];
+    select.dataset.persistence = splitPersistence;
+    this.renderSplitDiskChange();
   }
 
   private async applySplitLanguage(): Promise<void> {
@@ -3401,8 +3504,8 @@ class WrytroveApp {
     } catch { /* Keep plain text if syntax highlighting cannot load for secondary pane. */ }
   }
 
-  private openExportDialog(): void {
-    const doc = this.active;
+  private openExportDialog(preferredDocId?: string): void {
+    const doc = this.docs.find((item) => item.id === preferredDocId) ?? this.active;
     this.exportSourceDocId = doc.id;
     const markdownCheck = $<HTMLInputElement>('#export-as-markdown');
     markdownCheck.checked = isMarkdownName(doc.name);
@@ -4472,7 +4575,13 @@ class WrytroveApp {
       const entry = this.reviewTarget();
       if (entry) void this.keepFileVersion(entry);
     });
-    window.addEventListener('focus', () => { void this.checkActiveDisk(); });
+    window.addEventListener('focus', () => { this.checkVisibleDisks(); });
+    // Synchronous pane tracking: CodeMirror's focusChanged listener updates are debounced
+    // (~10ms) and can be coalesced away when closeMenus() focuses the primary editor and a
+    // command immediately refocuses the split pane in the same handler. DOM focusin fires
+    // synchronously with .focus(), so the last-typed pane is always current at command time.
+    $('#editor').addEventListener('focusin', () => { this.editorFocusPane = 'primary'; });
+    $('#split-editor').addEventListener('focusin', () => { this.editorFocusPane = 'secondary'; });
     $('#capture-submit').addEventListener('click', () => { void this.submitCapture(); });
     $<HTMLTextAreaElement>('#capture-text').addEventListener('keydown', (event) => {
       if ((event as KeyboardEvent).key === 'Enter' && ((event as KeyboardEvent).ctrlKey || (event as KeyboardEvent).metaKey)) {
@@ -4506,7 +4615,7 @@ class WrytroveApp {
     $('#setting-autosave').addEventListener('click', () => {
       this.settings.autosave = !this.settings.autosave;
       this.persistSettings();
-      if (!this.settings.autosave) window.clearTimeout(this.autosaveTimer);
+      if (!this.settings.autosave) { window.clearTimeout(this.autosaveTimer); this.autosavePendingDocs.clear(); }
       else this.scheduleAutosave();
       this.toast(this.settings.autosave
         ? 'Autosave on. Files with a location are saved two seconds after you stop typing.'
@@ -4608,10 +4717,7 @@ class WrytroveApp {
       const result = await saveSession(null);
       if (!result.saved) throw new Error('Could not remove recovery data.');
       await clearAllDrafts();
-      this.journaledIds.clear();
-      this.liveJournaledIds.clear();
-      this.liveJournalOwners.clear();
-      this.retiredLiveDraftIds.clear();
+      this.recovery.clearSlots();
       this.pendingReview.clear();
       for (const doc of this.docs) {
         doc.journalKey = null; doc.journalCursor = null;
@@ -4779,8 +4885,8 @@ class WrytroveApp {
         altKey: event.altKey,
         // Ctrl+B means "bold" only where bold can exist: a Markdown note with a real selection.
         // Everywhere else it keeps its documented "toggle sidebar" behaviour.
-        markdownBuffer: isMarkdownName(this.active?.name ?? ''),
-        hasSelection: !!this.view && this.view.state.selection.main.from !== this.view.state.selection.main.to,
+        markdownBuffer: isMarkdownName(this.commandDoc(this.focusedPane()).name),
+        hasSelection: (() => { const v = this.commandView(this.focusedPane()); return !!v && v.state.selection.main.from !== v.state.selection.main.to; })(),
       },
       this.settings.keybindings,
     );
@@ -4793,11 +4899,9 @@ class WrytroveApp {
       this.toast(`Built-in navigation kept for ${resolution.reservedConflict}.`);
     }
     if (resolution.shortcut.kind === 'format') this.runFormat(resolution.shortcut.format);
-    else if (this.splitView?.hasFocus && (resolution.shortcut.action === 'save' || resolution.shortcut.action === 'save-as')) {
-      // Resolve focus before any picker or asynchronous action can move it.
-      const target = this.docs.find((doc) => doc.id === this.splitDocId);
-      if (target) void this.saveDoc(target, resolution.shortcut.action === 'save-as');
-    } else void this.handleAction(resolution.shortcut.action);
+    // handleAction resolves the focused pane before closeMenus can move focus, so save/undo/
+    // format shortcuts behave the same from the keyboard, toolbar and menus.
+    else void this.handleAction(resolution.shortcut.action);
   }
 
   private bindBrowserDrop(): void {
