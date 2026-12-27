@@ -12,7 +12,7 @@
     "dev": "vite --host 0.0.0.0",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "test": "vitest run && node --test tests/val02-fixtures.node.mjs",
+    "test": "vitest run && node --test tests/val02-fixtures.node.mjs tests/bundle-budget.node.mjs",
     "test:e2e": "playwright test",
     "benchmark": "vitest bench scripts/performance-baseline.bench.ts",
     "benchmark:json": "vitest bench scripts/performance-baseline.bench.ts --run --reporter=json --outputFile=benchmark-results.json",
@@ -32,7 +32,9 @@
     "ai:eval": "node --import tsx scripts/validation/run-ai-eval.ts",
     "validate:roadmap": "node scripts/validate-roadmap.js .github/roadmap.json",
     "check:scripts": "tsc --noEmit -p tsconfig.scripts.json && tsc --noEmit -p tsconfig.scripts-strict.json",
-    "roadmap:drift": "node --import tsx scripts/discover.ts .github/roadmap.json"
+    "roadmap:drift": "node --import tsx scripts/discover.ts .github/roadmap.json",
+    "check:bundle": "node scripts/check-bundle-budget.mjs",
+    "benchmark:startup": "node scripts/benchmark-startup.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.0",
