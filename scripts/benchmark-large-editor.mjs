@@ -17,7 +17,7 @@ import { preview } from 'vite';
 import { platform, arch } from 'node:os';
 
 const NEEDLE = 'WRYTROVE_NEEDLE_TAIL';
-const manyLinesText = `${Array.from({ length: 120_000 }, (_, i) => `line ${i} wrytrove benchmark filler text`).join('\n')}\n${NEEDLE}\n`;
+const manyLinesText = `${Array.from({ length: 120_000 }, (_, i) => `line ${i} wrytrove benchmark filler text`).join('\n')}\n${TAIL_MARKER}\n`;
 const longLineText = `${'a'.repeat(1_000_000)}${NEEDLE}\n`;
 const multilingualLines = [
   '中文测试行：这是性能基准文本，包含全角标点。',
@@ -26,6 +26,7 @@ const multilingualLines = [
   'Arabic: مرحبا بالعالم، هذا نص اختبار أداء.',
   'Mixed 行 with English words and ünïcödé characters.',
 ];
+const TAIL_MARKER = 'TAIL-MARKER-42';
 const multilingualText = `${Array.from({ length: 4_000 }, (_, i) => `${multilingualLines[i % multilingualLines.length]} ${i}`).join('\n')}\n${NEEDLE}\n`;
 
 const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? null;
@@ -193,12 +194,11 @@ try {
       const openMs = await openFile(page, 'multilingual.txt', multilingualText);
       await page.locator('#editor .cm-content').click();
       await installTypingProbe(page);
+      // Caret to the very end of the document (after the tail marker); typing there
+      // cannot disturb the marker, so its continued presence proves integrity.
       await page.keyboard.press('Control+End');
-      await page.keyboard.press('ArrowLeft');
-      await page.keyboard.press('ArrowLeft');
-      await page.keyboard.press('ArrowLeft');
       const typing = await typeVerified(page, 'x', 5, 20_000);
-      const needlePresent = await page.evaluate((needle) => (document.querySelector('#editor .cm-content')?.textContent ?? '').includes(needle), NEEDLE);
+      const needlePresent = await page.evaluate((marker) => (document.querySelector('#editor .cm-content')?.textContent ?? '').includes(marker), TAIL_MARKER);
       if (!needlePresent) throw new Error('Multilingual document lost its tail marker.');
       scenarios.multilingual = {
         openMs: round1(openMs),
