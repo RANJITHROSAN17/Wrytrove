@@ -262,3 +262,70 @@ test('closing a dirty tab under review protects both versions', async ({ page })
   await page.locator('.tab').filter({ hasText: 'draft.txt' }).first().click();
   await expect(page.locator('.cm-content')).toContainText('fresh edits');
 });
+
+test('fresh edits made under review survive repeated abrupt restarts', async ({ page }) => {
+  await openNative(page);
+  await expect.poll(() => page.evaluate(async () => {
+    const storagePath = '/src/storage.ts';
+    const session = await (await import(storagePath)).loadSession();
+    return session?.documents.some((doc: { name: string }) => doc.name === 'draft.txt');
+  })).toBe(true);
+  await page.evaluate(async () => {
+    const storagePath = '/src/storage.ts';
+    const journalPath = '/src/recovery-journal-store.ts';
+    const session = await (await import(storagePath)).loadSession();
+    const doc = session.documents.find((item: { name: string }) => item.name === 'draft.txt');
+    const result = await (await import(journalPath)).commitDraft({
+      docId: doc.id, pathToken: null, baseHash: 'a'.repeat(64), sequence: 1, timestamp: Date.now(),
+      encoding: 'UTF-8', lineEnding: 'LF', cursor: 0, text: 'held draft',
+    });
+    if (!result.saved) throw new Error('Failed to seed recovery journal');
+  });
+  await page.reload();
+  await expect(page.locator('#draft-review')).toBeVisible();
+
+  // Type on the visible file-version tab, then wait until the live edits are journaled under
+  // their own companion entry — the point at which an abrupt kill must preserve both versions.
+  const liveText = () => page.evaluate(async () => {
+    const storagePath = '/src/storage.ts';
+    const journalPath = '/src/recovery-journal-store.ts';
+    const session = await (await import(storagePath)).loadSession();
+    const doc = session.documents.find((item: { name: string }) => item.name === 'draft.txt');
+    const read = await (await import(journalPath)).readRecoveryDrafts();
+    return read.drafts.find((draft: { companionFor?: string }) => draft.companionFor === doc.id)?.text ?? '';
+  });
+  await page.locator('.cm-content').click();
+  await page.keyboard.insertText('fresh edits');
+  await expect.poll(liveText).toContain('fresh edits');
+  const heldText = () => page.evaluate(async () => {
+    const storagePath = '/src/storage.ts';
+    const journalPath = '/src/recovery-journal-store.ts';
+    const session = await (await import(storagePath)).loadSession();
+    const doc = session.documents.find((item: { name: string }) => item.name === 'draft.txt');
+    const read = await (await import(journalPath)).readRecoveryDrafts();
+    return read.drafts.find((draft: { docId: string }) => draft.docId === doc.id)?.text ?? '';
+  });
+  await expect.poll(heldText).toBe('held draft');
+
+  // Abrupt restart: live edits remain visible, the held draft still waits for review.
+  await page.reload();
+  await expect(page.locator('#draft-review')).toBeVisible();
+  await expect(page.locator('.cm-content')).toContainText('fresh edits');
+
+  // A second session of edits, then another restart: both edits and both versions survive.
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText(' second session');
+  await expect.poll(liveText).toContain('second session');
+  await page.reload();
+  await expect(page.locator('#draft-review')).toBeVisible();
+  await expect(page.locator('.cm-content')).toContainText('second session');
+  await expect.poll(heldText).toBe('held draft');
+
+  // Resolving still works after the restarts: Compare opens the held draft as its own tab and
+  // the original tab keeps every live edit.
+  await page.locator('#draft-review-compare').click();
+  await expect(page.locator('.cm-content')).toContainText('held draft');
+  await page.locator('.tab').filter({ hasText: 'draft.txt' }).first().click();
+  await expect(page.locator('.cm-content')).toContainText('second session');
+});

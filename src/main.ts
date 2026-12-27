@@ -35,11 +35,11 @@ import { MAX_ACTION_SELECTION, buildActionRequest, getAiAction, type AiActionId 
 import { chunkDocument, retrievePassages, type AskAnswerResult } from './ask-document';
 import { retrieveWorkspacePassages, type WorkspaceAskNote, type WorkspacePassageMeta } from './ask-workspace';
 import { hasPartialSessionMetadata, loadSession, loadSettings, MAX_FONT_SIZE, MIN_FONT_SIZE, saveSession, saveSettings, type SavedDocument, type Session, type Settings } from './storage';
-import { chooseRestoreText, classifyDraft, nextJournalSequence, type DraftInput, type RecoveryRelation } from './recovery-journal';
+import { chooseRestoreText, classifyDraft, liveDraftDocId, nextJournalSequence, type DraftInput, type RecoveryRelation } from './recovery-journal';
 import { KeyUnavailableError, type JournalKeyRing } from './recovery-crypto';
 import { nativeJournalKeyProvider } from './journal-key';
-import { clearAllDrafts, commitDraft, deleteDraftsFor, readRecoveryDrafts, updateDraftCursor } from './recovery-journal-store';
-import { decideRestore, planRecoveryReview } from './recovery-review';
+import { clearAllDrafts, commitDraft, deleteDraftAt, deleteDraftsFor, readRecoveryDrafts, updateDraftCursor } from './recovery-journal-store';
+import { draftContentEquals, groupRecoveryDrafts, planHeldRestore, planRecoveryReview } from './recovery-review';
 import { buildAccessRows, comparablePath, pathInside, type AccessRow, type PanelFolder } from './access-panel';
 import { LeaseRegistry } from './access-leases';
 import { isAccessRevokedError, listRevokedFolders, restoreFolderAccess, revokeFolderAccess } from './access-revocation';
@@ -120,6 +120,16 @@ interface Doc {
   journalKey: string | null;
   /** Caret last stored with that draft. Written without touching the chunks when only it changes. */
   journalCursor: number | null;
+  /**
+   * Batch 2: the live-edits companion slot, used only while this tab's recovered draft is held
+   * for review. Fresh edits on the visible (file-version) tab are journaled under a separate
+   * companion id (`liveDraftDocId`) so a crash can never collapse the held draft and the live
+   * edits into a single recovery entry. Null/-1 when no companion entry exists.
+   */
+  liveJournalId: string | null;
+  liveSeq: number;
+  liveKey: string | null;
+  liveCursor: number | null;
 }
 interface ConfirmButton { id: string; label: string; style?: 'primary' | 'danger'; }
 
@@ -154,6 +164,16 @@ class WrytroveApp {
   private recoveryMetadataSaved = false;
   private partialRecovery = false;
   private journaledIds = new Set<string>();
+  /** Batch 2: companion (live-edits) journal ids with a stored entry, and their owning tab. */
+  private liveJournaledIds = new Set<string>();
+  private liveJournalOwners = new Map<string, string>();
+  /**
+   * Companion entries superseded during a journal pass. They are deleted only after the session
+   * snapshot that supersedes them is durable, never inside the journal pass itself.
+   */
+  private retiredLiveDraftIds = new Set<string>();
+  /** Serialises recovery flushes so an older, slower write can never finish after a newer one. */
+  private recoveryQueueTail: Promise<unknown> = Promise.resolve();
   /** Identity of the last written session snapshot, excluding document text. */
   private sessionKey = '';
   private diskChecks = new Map<string, 'changed' | 'unavailable'>();
@@ -381,30 +401,78 @@ class WrytroveApp {
         // A newer unfinished draft is reported on its own; the last complete recovery is still restored.
         if (journal.partial.length) this.toast(`${journal.partial.length} newer recovery draft(s) were incomplete and were not restored. The last complete recovery is shown where one exists.`);
         else if (journal.skipped) this.toast(`${journal.skipped} recovery draft(s) could not be verified and were skipped.`);
-        const drafts = new Map(journal.drafts.map((draft) => [draft.docId, draft]));
+        // Batch 2: held drafts and live-edits companions are separate journal entries. Grouping
+        // them by tab first is what keeps a crash from collapsing two edited versions into one.
+        const { heldByDoc, liveByDoc } = groupRecoveryDrafts(journal.drafts);
         const snapshotIds = new Set(session?.documents.map((doc) => doc.id) ?? []);
         // Do not silently drop tabs from large saved sessions.
-        const { relations, baselines } = await this.draftRelations(session?.documents ?? [], drafts);
+        const { relations, baselines } = await this.draftRelations(session?.documents ?? [], heldByDoc, liveByDoc);
         for (const saved of session?.documents ?? []) {
-          const draft = drafts.get(saved.id) ?? null;
+          const held = heldByDoc.get(saved.id) ?? null;
+          const live = liveByDoc.get(saved.id) ?? null;
           const relation = relations.get(saved.id) ?? null;
-          const differs = !!draft && (!!saved.textRedacted || chooseRestoreText(saved.text, draft) === 'draft');
-          const decision = decideRestore(!!draft, differs, relation);
-          // A draft that conflicts with the file on disk never replaces the text; it waits for the user.
-          if (decision === 'review' && draft) this.pendingReview.set(saved.id, { draft, relation: relation ?? 'disk-newer' });
-          const nextSaved = decision === 'draft' ? this.applyDraft(saved, draft, baselines.get(saved.id) ?? null) : saved;
-          if (decision !== 'draft' && saved.textRedacted) this.redactedIds.add(saved.id);
+          // A snapshot written before companions existed can itself carry the live edits.
+          const snapshotHasUnsavedEdits = !saved.textRedacted && saved.text !== (saved.savedText ?? saved.text);
+          const decision = planHeldRestore({ hasHeld: !!held, hasLive: !!live, snapshotHasUnsavedEdits, relation });
+          let nextSaved = saved;
+          if (decision === 'apply-held' && held) {
+            nextSaved = this.applyDraft(saved, held, baselines.get(saved.id) ?? null);
+          } else if (decision === 'apply-live' && live) {
+            nextSaved = saved.textRedacted
+              ? { ...saved, text: live.text, savedText: baselines.get(saved.id) ?? '', selection: live.cursor, encoding: live.encoding, lineEnding: live.lineEnding, hash: live.baseHash ?? saved.hash, textRedacted: false }
+              : this.applyDraft(saved, live, null);
+          } else if (decision === 'review-held' && held) {
+            // A draft that conflicts with the file on disk never replaces the text; it waits for the user.
+            this.pendingReview.set(saved.id, { draft: held, relation: relation ?? 'disk-newer' });
+          } else if (decision === 'review-held-live' && held) {
+            // Live edits are the newest editor work: they stay visible whatever the held draft's
+            // relation to disk now is, and the held draft keeps waiting for an explicit choice.
+            this.pendingReview.set(saved.id, { draft: held, relation: relation ?? 'disk-newer' });
+            if (live) {
+              const baseline = saved.textRedacted ? (baselines.get(saved.id) ?? '') : (saved.savedText ?? saved.text);
+              nextSaved = { ...saved, text: live.text, savedText: baseline, selection: live.cursor, encoding: live.encoding, lineEnding: live.lineEnding, hash: live.baseHash ?? saved.hash, textRedacted: false };
+            }
+            // Legacy case: the snapshot text already is the live text, savedText the file baseline.
+          }
+          if (saved.textRedacted && (decision === 'review-held' || decision === 'snapshot')) this.redactedIds.add(saved.id);
           this.docs.push(this.restoreDoc(nextSaved));
         }
-        // A draft without a snapshot tab becomes a recovered tab rather than being dropped.
-        for (const draft of drafts.values()) if (!snapshotIds.has(draft.docId)) this.docs.push(this.recoveredDoc(draft));
+        // Drafts without a snapshot tab become recovered tabs rather than being dropped — but
+        // never twice. A crash inside Compare draft can leave the copy's entry behind while the
+        // original tab still holds the same draft; the held entry stays authoritative and the
+        // duplicate orphan is queued for cleanup on the next journal flush.
+        const snapshotHeld = [...heldByDoc.values()].filter((draft) => snapshotIds.has(draft.docId));
+        for (const [baseId, held] of heldByDoc) {
+          if (snapshotIds.has(baseId)) continue;
+          const live = liveByDoc.get(baseId) ?? null;
+          if (!live && snapshotHeld.some((heldDraft) => draftContentEquals(held, heldDraft))) {
+            this.journaledIds.add(held.docId);
+            continue;
+          }
+          this.docs.push(this.recoveredDoc(held));
+          if (live && !draftContentEquals(live, held)) this.pendingReview.set(baseId, { draft: held, relation: 'disk-newer' });
+        }
+        for (const [baseId, live] of liveByDoc) {
+          if (snapshotIds.has(baseId) || heldByDoc.has(baseId)) continue;
+          this.docs.push(this.recoveredDoc(live, baseId));
+        }
         for (const doc of this.docs) {
-          const draft = drafts.get(doc.id);
-          if (!draft) continue;
-          doc.journalSeq = draft.sequence;
-          doc.journalKey = journalKeyOf(draft.text, draft.encoding, draft.lineEnding);
-          doc.journalCursor = draft.cursor;
-          this.journaledIds.add(doc.id);
+          const held = heldByDoc.get(doc.id);
+          if (held) {
+            doc.journalSeq = held.sequence;
+            doc.journalKey = journalKeyOf(held.text, held.encoding, held.lineEnding);
+            doc.journalCursor = held.cursor;
+            this.journaledIds.add(doc.id);
+          }
+          const live = liveByDoc.get(doc.id);
+          if (live) {
+            doc.liveJournalId = live.docId;
+            doc.liveSeq = live.sequence;
+            doc.liveKey = journalKeyOf(live.text, live.encoding, live.lineEnding);
+            doc.liveCursor = live.cursor;
+            this.liveJournaledIds.add(live.docId);
+            this.liveJournalOwners.set(live.docId, doc.id);
+          }
         }
         if (this.docs.length) {
           this.activeId = session && this.docs.some((doc) => doc.id === session.activeId) ? session.activeId : this.docs[0].id;
@@ -458,6 +526,7 @@ class WrytroveApp {
       mixedLineEndings: !!options.mixed, hash: options.hash || null,
       override: options.override || null, sample: !!options.sample, saving: false, revision: 0,
       journalSeq: -1, journalKey: null, journalCursor: null,
+      liveJournalId: null, liveSeq: -1, liveKey: null, liveCursor: null,
     };
     this.docStore.open({ id: doc.id, path: refPath(doc.ref), content: text, baseHash: doc.hash });
     if (typeof options.savedText === 'string' && options.savedText !== text) {
@@ -656,28 +725,40 @@ class WrytroveApp {
     window.clearTimeout(this.recoveryTimer);
     this.recoveryTimer = window.setTimeout(() => { void this.flushRecovery(); }, 1200);
   }
-  /** Compares each restored draft with the file on disk. Unreadable files count as changed, so they go to review. */
-  private async draftRelations(documents: SavedDocument[], drafts: Map<string, DraftInput>): Promise<{ relations: Map<string, RecoveryRelation>; baselines: Map<string, string> }> {
+  /**
+   * Compares each held draft with the file on disk. Unreadable files count as changed, so they
+   * go to review. Live companions need no relation (they are never auto-applied over a held
+   * draft), but a sealed tab showing live edits still needs the current disk text as its saved
+   * baseline, so baselines are read for those tabs too.
+   */
+  private async draftRelations(documents: SavedDocument[], heldDrafts: Map<string, DraftInput>, liveDrafts: Map<string, DraftInput>): Promise<{ relations: Map<string, RecoveryRelation>; baselines: Map<string, string> }> {
     const relations = new Map<string, RecoveryRelation>();
     const baselines = new Map<string, string>();
     for (const saved of documents) {
-      const draft = drafts.get(saved.id);
-      if (!draft || !saved.path || !desktop || (!saved.textRedacted && chooseRestoreText(saved.text, draft) === 'snapshot')) continue;
+      const held = heldDrafts.get(saved.id);
+      const live = liveDrafts.get(saved.id);
+      if ((!held && !live) || !saved.path || !desktop) continue;
+      const needsRelation = !!held && (!!saved.textRedacted || !!live || chooseRestoreText(saved.text, held) === 'draft');
+      const needsBaseline = !!live && saved.textRedacted;
+      if (!needsRelation && !needsBaseline) continue;
       try {
-        const contentHash = await sha256(encodeFile(draft.text, draft.encoding, draft.lineEnding));
         let diskBytes: Uint8Array | null = null;
         let diskHash: string | null = null;
         try {
           diskBytes = (await readNative(saved.path)).bytes;
           diskHash = await sha256(diskBytes);
         } catch { diskHash = null; }
-        const relation = classifyDraft({ baseHash: draft.baseHash, contentHash }, diskHash);
-        relations.set(saved.id, relation);
-        if (saved.textRedacted && relation === 'draft-newer' && diskBytes) {
+        let relation: RecoveryRelation | null = null;
+        if (held && needsRelation) {
+          const contentHash = await sha256(encodeFile(held.text, held.encoding, held.lineEnding));
+          relation = classifyDraft({ baseHash: held.baseHash, contentHash }, diskHash);
+          relations.set(saved.id, relation);
+        }
+        if (saved.textRedacted && diskBytes && (live || relation === 'draft-newer')) {
           try { baselines.set(saved.id, decodeFile(diskBytes).text); } catch { /* ignore unreadable baseline */ }
         }
       } catch {
-        relations.set(saved.id, 'disk-newer');
+        if (held && needsRelation) relations.set(saved.id, 'disk-newer');
       }
     }
     return { relations, baselines };
@@ -695,16 +776,150 @@ class WrytroveApp {
     };
   }
 
-  /** A draft whose tab snapshot is missing. It is kept as an unsaved tab, never dropped. */
-  private recoveredDoc(draft: DraftInput): Doc {
+  /**
+   * A draft whose tab snapshot is missing. It is kept as an unsaved tab, never dropped.
+   * `tabId` is the base tab id for companion drafts, so the recovered tab journals under the
+   * same identity on the next flush instead of forking a new one each restart.
+   */
+  private recoveredDoc(draft: DraftInput, tabId: string = draft.docId): Doc {
     return this.makeDoc('Recovered draft.txt', draft.text, {
-      id: draft.docId, encoding: draft.encoding, lineEnding: draft.lineEnding, cursor: draft.cursor, savedText: '',
+      id: tabId, encoding: draft.encoding, lineEnding: draft.lineEnding, cursor: draft.cursor, savedText: '',
     });
+  }
+
+  /** Run one recovery operation after every previously queued one, never concurrently. */
+  private enqueueRecovery<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.recoveryQueueTail.then(operation, operation);
+    this.recoveryQueueTail = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Everything a journal pass captures for one tab; compared before/after each awaited write. */
+  private journalSignature(doc: Doc): string {
+    return [
+      this.pendingReview.get(doc.id)?.draft.sequence ?? '',
+      this.dirty(doc),
+      journalKeyOf(doc.state.doc.toString(), doc.encoding, doc.lineEnding),
+      doc.state.selection.main.head,
+    ].join('\u0000');
+  }
+
+  /**
+   * Mark a tab's live-companion entry superseded. The entry is deleted by the flush that owns
+   * this pass, after its snapshot is durable — deleting it here could destroy the only copy of
+   * the live edits if the process dies between the journal pass and the snapshot write.
+   */
+  private retireLiveDraft(doc: Doc): boolean {
+    const liveId = doc.liveJournalId;
+    if (!liveId || !this.liveJournaledIds.has(liveId)) return false;
+    this.retiredLiveDraftIds.add(liveId);
+    doc.liveJournalId = null;
+    doc.liveSeq = -1;
+    doc.liveKey = null;
+    doc.liveCursor = null;
+    return true;
+  }
+
+  private async deleteRetiredLiveDrafts(): Promise<void> {
+    for (const liveId of [...this.retiredLiveDraftIds]) {
+      try {
+        await deleteDraftsFor(liveId);
+        this.retiredLiveDraftIds.delete(liveId);
+        this.liveJournaledIds.delete(liveId);
+        this.liveJournalOwners.delete(liveId);
+      } catch {
+        // Keep the id queued for the next flush; startup grouping tolerates the orphan meanwhile.
+      }
+    }
+  }
+
+  /**
+   * One journal pass over a single tab. Returns the quota flag instead of throwing so one tab's
+   * failure cannot skip journaling the tabs after it. A held draft's own entry (under the tab
+   * id) is never touched here; fresh edits go to the companion slot under a separate id.
+   */
+  private async journalDocument(doc: Doc, keyRing: JournalKeyRing | null): Promise<{ textChanged: boolean; quotaExceeded: boolean | null }> {
+    const held = this.pendingReview.get(doc.id);
+    const text = doc.state.doc.toString();
+    const cursor = doc.state.selection.main.head;
+    const key = journalKeyOf(text, doc.encoding, doc.lineEnding);
+    if (held) {
+      // A draft under review is kept until the user resolves it. Edits typed on the visible
+      // file-version tab are newer work and get their own companion entry, so an abrupt kill
+      // preserves both versions instead of only the one the snapshot happened to capture.
+      if (!this.dirty(doc)) return { textChanged: this.retireLiveDraft(doc), quotaExceeded: null };
+      if (doc.liveKey === key) {
+        if (doc.liveSeq >= 0 && doc.liveJournalId && doc.liveCursor !== cursor) {
+          const moved = await updateDraftCursor(doc.liveJournalId, doc.liveSeq, cursor, keyRing);
+          doc.liveCursor = moved ? cursor : null;
+        }
+        return { textChanged: false, quotaExceeded: null };
+      }
+      const liveId = doc.liveJournalId ?? liveDraftDocId(doc.id);
+      doc.liveJournalId = liveId;
+      const sequence = nextJournalSequence(doc.liveSeq, Date.now());
+      const result = await commitDraft({
+        docId: liveId, companionFor: doc.id, pathToken: null, baseHash: doc.hash, sequence, timestamp: Date.now(),
+        encoding: doc.encoding, lineEnding: doc.lineEnding, cursor, text,
+      }, keyRing);
+      if (!result.saved) {
+        if (result.lastCompleteSequence !== null) {
+          if (result.lastCompleteSequence > doc.liveSeq) doc.liveSeq = result.lastCompleteSequence;
+          this.liveJournaledIds.add(liveId);
+          this.liveJournalOwners.set(liveId, doc.id);
+        }
+        return { textChanged: true, quotaExceeded: result.quotaExceeded };
+      }
+      doc.liveSeq = sequence;
+      doc.liveKey = key;
+      doc.liveCursor = cursor;
+      this.liveJournaledIds.add(liveId);
+      this.liveJournalOwners.set(liveId, doc.id);
+      return { textChanged: true, quotaExceeded: null };
+    }
+    if (!this.dirty(doc)) {
+      let textChanged = false;
+      if (doc.journalKey !== null) {
+        await deleteDraftsFor(doc.id);
+        doc.journalKey = null;
+        doc.journalCursor = null;
+        this.journaledIds.delete(doc.id);
+        textChanged = true;
+      }
+      if (this.retireLiveDraft(doc)) textChanged = true;
+      return { textChanged, quotaExceeded: null };
+    }
+    if (doc.journalKey === key) {
+      // Same text and format: store only the caret. Re-sending every chunk here is what made a
+      // click in a long document cost a full draft write.
+      if (doc.journalSeq >= 0 && doc.journalCursor !== cursor) {
+        const moved = await updateDraftCursor(doc.id, doc.journalSeq, cursor, keyRing);
+        doc.journalCursor = moved ? cursor : null;
+      }
+      return { textChanged: this.retireLiveDraft(doc), quotaExceeded: null };
+    }
+    const sequence = nextJournalSequence(doc.journalSeq, Date.now());
+    const result = await commitDraft({
+      docId: doc.id, pathToken: null, baseHash: doc.hash, sequence, timestamp: Date.now(),
+      encoding: doc.encoding, lineEnding: doc.lineEnding, cursor, text,
+    }, keyRing);
+    if (!result.saved) {
+      if (result.lastCompleteSequence !== null && result.lastCompleteSequence > doc.journalSeq) doc.journalSeq = result.lastCompleteSequence;
+      return { textChanged: true, quotaExceeded: result.quotaExceeded };
+    }
+    doc.journalSeq = sequence;
+    doc.journalKey = key;
+    doc.journalCursor = cursor;
+    this.journaledIds.add(doc.id);
+    // The main slot now carries this text durably, so any companion entry is superseded.
+    this.retireLiveDraft(doc);
+    return { textChanged: true, quotaExceeded: null };
   }
 
   /**
    * Write drafts for changed tabs and remove drafts for tabs that are closed or clean.
-   * Each write is atomic in the journal, so a failure keeps the last complete draft.
+   * Each write is atomic in the journal, so a failure keeps the last complete draft. One tab's
+   * failure no longer aborts the pass: later tabs are still journaled in this flush.
    */
   private async writeJournal(): Promise<{ saved: boolean; quotaExceeded: boolean; textChanged: boolean }> {
     let keyRing: JournalKeyRing | null = null;
@@ -716,53 +931,46 @@ class WrytroveApp {
     // True when any document's text, format or draft presence changed. A flush that only moved a
     // caret leaves the session snapshot valid, so the caller can skip rewriting it.
     let textChanged = false;
+    let failure: { quotaExceeded: boolean } | null = null;
     for (const id of [...this.journaledIds]) {
       if (open.has(id)) continue;
       await deleteDraftsFor(id);
       this.journaledIds.delete(id);
       textChanged = true;
     }
-    for (const doc of this.docs) {
-      // A draft under review is kept until the user resolves it, even though the tab text matches the snapshot.
-      if (this.pendingReview.has(doc.id)) continue;
-      if (!this.dirty(doc)) {
-        if (doc.journalKey !== null) {
-          await deleteDraftsFor(doc.id);
-          doc.journalKey = null;
-          doc.journalCursor = null;
-          this.journaledIds.delete(doc.id);
-          textChanged = true;
-        }
-        continue;
-      }
-      const text = doc.state.doc.toString();
-      const cursor = doc.state.selection.main.head;
-      const key = journalKeyOf(text, doc.encoding, doc.lineEnding);
-      if (doc.journalKey === key) {
-        // Same text and format: store only the caret. Re-sending every chunk here is what made a
-        // click in a long document cost a full draft write.
-        if (doc.journalSeq >= 0 && doc.journalCursor !== cursor) {
-          const moved = await updateDraftCursor(doc.id, doc.journalSeq, cursor, keyRing);
-          doc.journalCursor = moved ? cursor : null;
-        }
-        continue;
-      }
-      const sequence = nextJournalSequence(doc.journalSeq, Date.now());
-      const result = await commitDraft({
-        docId: doc.id, pathToken: null, baseHash: doc.hash, sequence, timestamp: Date.now(),
-        encoding: doc.encoding, lineEnding: doc.lineEnding, cursor, text,
-      }, keyRing);
-      if (!result.saved) return { saved: false, quotaExceeded: result.quotaExceeded, textChanged: true };
+    for (const [liveId, baseId] of [...this.liveJournalOwners]) {
+      if (open.has(baseId)) continue;
+      await deleteDraftsFor(liveId);
+      this.liveJournalOwners.delete(liveId);
+      this.liveJournaledIds.delete(liveId);
+      this.retiredLiveDraftIds.delete(liveId);
       textChanged = true;
-      doc.journalSeq = sequence;
-      doc.journalKey = key;
-      doc.journalCursor = cursor;
-      this.journaledIds.add(doc.id);
     }
-    return { saved: true, quotaExceeded: false, textChanged };
+    for (const doc of this.docs) {
+      // The tab may change while its draft is being written. Rewriting from the fresh state
+      // (bounded passes) stops an older completion from standing as the newest recovery copy
+      // while newer text exists only in memory; anything still moving is picked up next flush.
+      for (let pass = 0; pass < 3; pass += 1) {
+        if (!this.docs.includes(doc)) break;
+        const before = this.journalSignature(doc);
+        const outcome = await this.journalDocument(doc, keyRing);
+        if (outcome.textChanged) textChanged = true;
+        if (outcome.quotaExceeded !== null) {
+          failure ??= { quotaExceeded: outcome.quotaExceeded };
+          break;
+        }
+        if (this.journalSignature(doc) === before) break;
+        textChanged = true;
+      }
+    }
+    return { saved: !failure, quotaExceeded: failure?.quotaExceeded ?? false, textChanged };
   }
 
-  private async flushRecovery(): Promise<boolean> {
+  private flushRecovery(): Promise<boolean> {
+    return this.enqueueRecovery(() => this.flushRecoveryOnce());
+  }
+
+  private async flushRecoveryOnce(): Promise<boolean> {
     if (!this.settings.recovery || !this.view) return true;
     if (this.recoveryBlocked) return false;
     window.clearTimeout(this.recoveryTimer);
@@ -779,9 +987,18 @@ class WrytroveApp {
       // The snapshot repeats every open document's text. When neither the text (journal) nor the
       // session metadata changed, rewriting it would cost a full copy of the session for nothing.
       const snapshotKey = this.sessionMetaKey();
-      if (!journal.textChanged && snapshotKey === this.sessionKey) return true;
+      if (!journal.textChanged && snapshotKey === this.sessionKey) {
+        // The durable snapshot already describes this state, so superseded companions are safe
+        // to remove even when no snapshot rewrite was needed this flush.
+        await this.deleteRetiredLiveDrafts();
+        return true;
+      }
       const result = await saveSession(this.snapshot());
-      if (result.saved) this.sessionKey = snapshotKey;
+      if (result.saved) {
+        this.sessionKey = snapshotKey;
+        // Only now is the snapshot that supersedes companion entries durable.
+        await this.deleteRetiredLiveDrafts();
+      }
       if (!result.saved && !this.recoveryFailed) this.toast('Could not save a local recovery copy. Save your work to a file.');
       this.recoveryFailed = !result.saved;
       this.recoveryQuotaExceeded = result.quotaExceeded;
@@ -1214,6 +1431,7 @@ class WrytroveApp {
     const doc = this.docs.find((item) => item.id === id); if (!doc || !(await this.confirmClose(doc))) return false;
     const index = this.docs.indexOf(doc); const wasActive = doc.id === this.activeId;
     this.docs.splice(index, 1); this.docStore.close(doc.id); this.diskChecks.delete(doc.id); ++this.diskCheckSerial;
+    this.pendingReview.delete(doc.id);
     if (this.lastStatsKey.startsWith(`${doc.id}:`)) this.lastStatsKey = '';
     if (this.minimapCache?.key.startsWith(`${doc.id}:`)) this.minimapCache = null;
     if (!this.docs.length) this.docs.push(this.makeDoc('Untitled'));
@@ -2253,13 +2471,20 @@ class WrytroveApp {
     const held = this.pendingReview.get(id);
     const doc = this.docs.find((item) => item.id === id);
     if (!held || !doc) return;
+    // The copy's saved baseline is the file version the original tab shows. An empty held draft
+    // against an empty baseline would read as "clean", skip journaling entirely, and then lose
+    // its tab (and the held entry) in the crash window before the snapshot lands.
     const copy = this.makeDoc(`${doc.name} (draft)`, held.draft.text, {
-      encoding: held.draft.encoding, lineEnding: held.draft.lineEnding, cursor: held.draft.cursor, savedText: '',
+      encoding: held.draft.encoding, lineEnding: held.draft.lineEnding, cursor: held.draft.cursor, savedText: doc.savedDoc.toString(),
     });
     this.docs.push(copy);
     // Journal the copy first, while the original draft is still held, so no crash window loses the text.
-    const result = await this.writeJournal();
-    if (!result.saved) {
+    // Success is judged on the copy itself: an unrelated tab failing this flush must not make the
+    // user retry (and risk a duplicate) when the copy is already durably journaled.
+    await this.enqueueRecovery(() => this.writeJournal());
+    const copyJournaled = !this.dirty(copy)
+      || copy.journalKey === journalKeyOf(copy.state.doc.toString(), copy.encoding, copy.lineEnding);
+    if (!copyJournaled) {
       const idx = this.docs.indexOf(copy);
       if (idx >= 0) this.docs.splice(idx, 1);
       this.toast('Could not save the draft copy. The recovered draft is still kept; try again.');
@@ -2270,6 +2495,7 @@ class WrytroveApp {
     await deleteDraftsFor(id);
     this.journaledIds.delete(id);
     doc.journalKey = null;
+    doc.journalCursor = null;
     this.switchDoc(copy.id);
     await this.flushRecovery();
     this.renderAll();
@@ -2279,16 +2505,23 @@ class WrytroveApp {
   /** Keeps the file version and discards the held draft, after an explicit confirmation. */
   private async keepFileVersion(id: string): Promise<void> {
     const doc = this.docs.find((item) => item.id === id);
-    if (!this.pendingReview.has(id) || !doc) return;
+    const held = this.pendingReview.get(id);
+    if (!held || !doc) return;
     const choice = await this.confirm('Keep the file version?', `The recovered draft for “${doc.name}” will be discarded. The file on disk is not changed.`, [
       { id: 'cancel', label: 'Cancel' }, { id: 'discard', label: 'Discard draft', style: 'danger' },
     ]);
     if (choice !== 'discard') return;
+    const heldSequence = held.draft.sequence;
     this.pendingReview.delete(id);
-    await deleteDraftsFor(id);
     this.journaledIds.delete(id);
     doc.journalKey = null;
-    this.scheduleRecovery();
+    doc.journalCursor = null;
+    // Flush first: live edits are committed under the tab's own id and the snapshot lands before
+    // the held entry is removed, so no crash window can leave live edits with no journal copy.
+    // If the process dies in between, the held entry is simply an older timeline entry under a
+    // newer main draft — and discarding it was the user's explicit choice anyway.
+    await this.flushRecovery();
+    await deleteDraftAt(id, heldSequence).catch(() => undefined);
     this.renderAll();
   }
 
@@ -4369,8 +4602,14 @@ class WrytroveApp {
       if (!result.saved) throw new Error('Could not remove recovery data.');
       await clearAllDrafts();
       this.journaledIds.clear();
+      this.liveJournaledIds.clear();
+      this.liveJournalOwners.clear();
+      this.retiredLiveDraftIds.clear();
       this.pendingReview.clear();
-      for (const doc of this.docs) { doc.journalKey = null; doc.journalCursor = null; }
+      for (const doc of this.docs) {
+        doc.journalKey = null; doc.journalCursor = null;
+        doc.liveJournalId = null; doc.liveKey = null; doc.liveCursor = null; doc.liveSeq = -1;
+      }
       this.sessionKey = '';
       this.recoveryCleanupFailed = false;
       this.recoveryBlocked = false;
@@ -4399,7 +4638,7 @@ class WrytroveApp {
       this.settings.recoveryEncryption = next;
       const persisted = this.persistSettings();
       // Force all dirty tabs to rewrite in the new encryption mode cleanly.
-      for (const doc of this.docs) { doc.journalKey = null; doc.journalCursor = null; }
+      for (const doc of this.docs) { doc.journalKey = null; doc.journalCursor = null; doc.liveKey = null; doc.liveCursor = null; }
       this.sessionKey = '';
       if (this.settings.recovery && !this.recoveryBlocked) {
         const ok = await this.flushRecovery();

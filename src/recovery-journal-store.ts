@@ -8,8 +8,8 @@
 // run without any key. Plaintext and sealed rows can coexist, for example after encryption is
 // turned on or off.
 import {
-  assembleJournalEntry, buildJournalEntry, isValidManifest, planGarbageCollection,
-  type DraftInput, type JournalChunk, type JournalManifest, type JournalRecordSummary,
+  assembleJournalEntry, buildJournalEntry, isValidManifest, pinNewestComplete, planGarbageCollection,
+  planQuotaEviction, type DraftInput, type JournalChunk, type JournalManifest, type JournalRecordSummary,
 } from './recovery-journal';
 import {
   isSealedRecord, KeyUnavailableError, openText, sealText, type JournalKeyRing, type SealedRecord,
@@ -75,6 +75,8 @@ interface IndexRow {
   sequence: number;
   timestamp: number;
   byteLength: number;
+  /** Declared chunk count for plaintext manifests; null for sealed rows (not readable in clear). */
+  chunkCount: number | null;
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -154,8 +156,8 @@ const isSealedManifestRow = (row: unknown): row is SealedManifestRow => {
 };
 
 function indexOf(row: unknown): IndexRow | null {
-  if (isValidManifest(row)) return { docId: row.docId, sequence: row.sequence, timestamp: row.timestamp, byteLength: row.byteLength };
-  if (isSealedManifestRow(row)) return { docId: row.docId, sequence: row.sequence, timestamp: row.timestamp, byteLength: row.byteLength };
+  if (isValidManifest(row)) return { docId: row.docId, sequence: row.sequence, timestamp: row.timestamp, byteLength: row.byteLength, chunkCount: row.chunkCount };
+  if (isSealedManifestRow(row)) return { docId: row.docId, sequence: row.sequence, timestamp: row.timestamp, byteLength: row.byteLength, chunkCount: null };
   return null;
 }
 
@@ -168,8 +170,10 @@ export function commitDraft(input: DraftInput, ring: JournalKeyRing | null = nul
     });
     let manifestRow: ManifestRow;
     let chunkRows: ChunkRow[];
+    let incomingBytes = 0;
     try {
       const entry = await buildJournalEntry(input);
+      incomingBytes = entry.manifest.byteLength;
       if (ring) {
         const sealedManifest = await sealText(JSON.stringify(entry.manifest), ring, { kind: 'manifest', docId: input.docId, sequence: input.sequence });
         manifestRow = { version: entry.manifest.version, docId: input.docId, sequence: input.sequence, timestamp: input.timestamp, byteLength: entry.manifest.byteLength, sealed: sealedManifest };
@@ -186,26 +190,62 @@ export function commitDraft(input: DraftInput, ring: JournalKeyRing | null = nul
       if (error instanceof KeyUnavailableError) return fail({ keyUnavailable: true });
       return fail();
     }
-    try {
-      await writeAtomically([MANIFESTS, CHUNKS], (tx) => {
-        const chunks = tx.objectStore(CHUNKS);
-        for (const chunk of chunkRows) chunks.put(chunk);
-        tx.objectStore(MANIFESTS).put(manifestRow);
-      });
-    } catch (error) {
-      // The transaction aborted as a whole, so the previous complete draft is intact.
-      return fail({ quotaExceeded: isQuota(error) });
+    // One transaction holds every chunk plus the manifest, so an interrupted write (kill,
+    // abort, quota) commits nothing and the previous complete draft stays readable.
+    const attemptWrite = async (): Promise<'ok' | 'quota' | 'failed'> => {
+      try {
+        await writeAtomically([MANIFESTS, CHUNKS], (tx) => {
+          const chunks = tx.objectStore(CHUNKS);
+          for (const chunk of chunkRows) chunks.put(chunk);
+          tx.objectStore(MANIFESTS).put(manifestRow);
+        });
+        return 'ok';
+      } catch (error) {
+        return isQuota(error) ? 'quota' : 'failed';
+      }
+    };
+    let outcome = await attemptWrite();
+    if (outcome === 'failed') return fail();
+    if (outcome === 'quota') {
+      // Storage exhaustion must not deadlock against retention: a full journal whose space is
+      // held by older timeline entries would otherwise reject every new draft forever, because
+      // collection only ran after a successful commit. Evict reclaimable entries (never the
+      // pinned newest entry of any document, including this document's previous complete draft)
+      // and retry — first enough for the incoming draft, then everything reclaimable.
+      for (const target of [incomingBytes, Infinity]) {
+        const scan = await scanJournal().catch(() => null);
+        if (!scan) break;
+        const evictable = planQuotaEviction(pinNewestComplete(scan.records), target);
+        const orphanKeys = scan.orphanChunkKeys.slice(0, MAX_ORPHAN_SWEEP);
+        if (!evictable.length && !orphanKeys.length) break;
+        try {
+          await deleteEntries(evictable, orphanKeys);
+        } catch {
+          return fail({ quotaExceeded: true });
+        }
+        outcome = await attemptWrite();
+        if (outcome === 'ok') break;
+        if (outcome === 'failed') return fail();
+      }
+      if (outcome !== 'ok') return fail({ quotaExceeded: true });
     }
     await collectGarbage();
     return { saved: true, quotaExceeded: false, keyUnavailable: false, lastCompleteSequence: input.sequence };
   });
 }
 
-async function listIndex(): Promise<IndexRow[]> {
-  const db = await open();
-  const tx = db.transaction(MANIFESTS, 'readonly');
-  const all = await req(tx.objectStore(MANIFESTS).getAll());
-  return all.map(indexOf).filter((row): row is IndexRow => row !== null);
+async function collectGarbage(): Promise<void> {
+  try {
+    const scan = await scanJournal();
+    // Pinning comes first: an interrupted newer write must never turn retention against the
+    // last complete draft it shadowed. Orphan chunks (no manifest at all) are swept with the
+    // doomed entries so interrupted commits cannot leak storage forever.
+    const doomed = planGarbageCollection(pinNewestComplete(scan.records));
+    const orphanKeys = scan.orphanChunkKeys.slice(0, MAX_ORPHAN_SWEEP);
+    if (doomed.length || orphanKeys.length) await deleteEntries(doomed, orphanKeys);
+  } catch {
+    // Retention is best-effort. Extra entries are harmless; the pinned entry is never removed.
+  }
 }
 
 async function lastCompleteSequence(docId: string, ring: JournalKeyRing | null): Promise<number | null> {
@@ -228,20 +268,65 @@ async function lastCompleteSequence(docId: string, ring: JournalKeyRing | null):
   } catch { return null; }
 }
 
-async function collectGarbage(): Promise<void> {
-  try {
-    const records: JournalRecordSummary[] = await listIndex();
-    const doomed = planGarbageCollection(records);
-    if (!doomed.length) return;
-    await writeAtomically([MANIFESTS, CHUNKS], (tx) => {
-      for (const r of doomed) {
-        tx.objectStore(MANIFESTS).delete([r.docId, r.sequence]);
-        tx.objectStore(CHUNKS).delete(IDBKeyRange.bound([r.docId, r.sequence, -Infinity], [r.docId, r.sequence, Infinity]));
-      }
-    });
-  } catch {
-    // Retention is best-effort. Extra entries are harmless; the protected newest entry is never removed.
-  }
+/** Cap on orphan chunk keys swept in one pass; a pathological store drains over later commits. */
+const MAX_ORPHAN_SWEEP = 10_000;
+
+interface JournalScan {
+  records: JournalRecordSummary[];
+  /** Chunk rows whose (docId, sequence) has no manifest: debris an interrupted write can leave. */
+  orphanChunkKeys: IDBValidKey[];
+}
+
+/**
+ * One pass over the journal index plus a key-only cursor over the chunk store. Chunk payloads
+ * are never loaded here. The scan reports how many chunk rows each manifest actually has, which
+ * is what lets retention tell a complete entry from an interrupted partial write.
+ */
+async function scanJournal(): Promise<JournalScan> {
+  const db = await open();
+  const tx = db.transaction([MANIFESTS, CHUNKS], 'readonly');
+  const manifests = await req(tx.objectStore(MANIFESTS).getAll());
+  const indexRows = manifests.map(indexOf).filter((entry): entry is IndexRow => entry !== null);
+  const manifestKeys = new Set(indexRows.map((row) => `${row.docId}\u0000${row.sequence}`));
+  const counts = new Map<string, number>();
+  const orphanChunkKeys: IDBValidKey[] = [];
+  await new Promise<void>((resolve, reject) => {
+    const cursorRequest = tx.objectStore(CHUNKS).openCursor();
+    cursorRequest.onsuccess = () => {
+      const cursor = cursorRequest.result;
+      if (!cursor) { resolve(); return; }
+      const key = cursor.primaryKey as [string, number, number];
+      const entryKey = `${key[0]}\u0000${key[1]}`;
+      counts.set(entryKey, (counts.get(entryKey) ?? 0) + 1);
+      if (!manifestKeys.has(entryKey) && orphanChunkKeys.length <= MAX_ORPHAN_SWEEP) orphanChunkKeys.push(cursor.primaryKey);
+      cursor.continue();
+    };
+    cursorRequest.onerror = () => reject(cursorRequest.error || new Error('Draft journal scan failed.'));
+  });
+  const records = indexRows.map((row) => ({ ...row, presentChunks: counts.get(`${row.docId}\u0000${row.sequence}`) ?? 0 }));
+  return { records, orphanChunkKeys };
+}
+
+async function deleteEntries(entries: readonly JournalRecordSummary[], chunkKeys: readonly IDBValidKey[] = []): Promise<void> {
+  if (!entries.length && !chunkKeys.length) return;
+  await writeAtomically([MANIFESTS, CHUNKS], (tx) => {
+    for (const r of entries) {
+      tx.objectStore(MANIFESTS).delete([r.docId, r.sequence]);
+      tx.objectStore(CHUNKS).delete(IDBKeyRange.bound([r.docId, r.sequence, -Infinity], [r.docId, r.sequence, Infinity]));
+    }
+    for (const key of chunkKeys) tx.objectStore(CHUNKS).delete(key);
+  });
+}
+
+/** Remove exactly one journal entry, keeping every other entry for the document. */
+export function deleteDraftAt(docId: string, sequence: number): Promise<void> {
+  return serial(async () => {
+    if (typeof docId !== 'string' || !docId || docId.length > 200
+      || !Number.isSafeInteger(sequence) || sequence < 0) {
+      throw new Error('deleteDraftAt needs a document id and a non-negative sequence.');
+    }
+    await deleteEntries([{ docId, sequence, timestamp: 0, byteLength: 0 }]);
+  });
 }
 
 type Resolution = { kind: 'ok'; draft: DraftInput } | { kind: 'locked' } | { kind: 'bad' };

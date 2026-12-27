@@ -2,6 +2,14 @@
 
 ## Unreleased — after 0.5.0
 
+### Phase 1 Batch 2 — crash-proof recovery & independent draft preservation
+
+- **Fresh edits made while a recovered draft awaits review now survive an abrupt kill** (`src/main.ts`, `src/recovery-journal.ts`, `src/recovery-review.ts`): they are journaled under a separate companion id (`<tabId>~live`) with the association persisted in the sealed-or-plain manifest (`companionFor`), instead of having no journal entry at all. Startup groups held and live entries per tab and never lets the held draft replace newer live edits — including snapshots written before companions existed, which can carry the live edits in their own text. This closes the sealed-recovery case too, where the snapshot is redacted and previously held nothing.
+- **Recovery flushes are serialized and failure-isolated** (`src/main.ts`): queued flushes can no longer interleave so an older write finishes after a newer one; one tab's failed draft no longer aborts journaling for the tabs after it; and a tab edited while its draft was being written is rewritten from the fresh state. Companion entries made obsolete by a resolution are deleted only after the superseding snapshot is durable, and discarding a held draft removes exactly its entry (`deleteDraftAt`) after the live text is committed under the tab's own id.
+- **Storage exhaustion no longer deadlocks against retention** (`src/recovery-journal-store.ts`): a quota-failed commit evicts reclaimable older timeline entries — never the pinned newest entry of any document — and retries. Garbage collection now pins the newest structurally complete entry per document, so an interrupted partial write cannot cause retention to delete the last complete draft it shadowed, and orphan chunks left by interrupted commits are swept.
+- **Compare draft covers the empty-draft case** (`src/main.ts`): the copy's saved baseline is now the file version instead of empty text, so an empty held draft is journaled instead of reading as clean and vanishing in the crash window before its snapshot landed.
+- Tests: fault-injection coverage for interrupted commits, quota eviction/retry, partial-entry pinning, sealed companions and repeated-restart grouping (`tests/recovery-journal-store.test.ts`, `tests/recovery-journal.test.ts`, `tests/recovery-review.test.ts`), plus an abrupt-restart browser test for edits made under review (`tests/e2e/external-change.spec.ts`). Native Windows verification (kill windows, DPAPI key present/absent) remains pending per `docs/PRODUCT-PLAN-2026-12-27.md`.
+
 ### AI workspace Q&A, streaming & sync guidance
 
 - Upgrade **Ask your notes (read-only)** (`src/ask-workspace.ts`, `src/ai-provider-adapter.ts`): search bounded excerpts across open workspace folders and live open tabs (`Workspace notes`) or `Current document`, preview exact passages/bytes offline via **Preview scope**, and jump straight to verified file + line citations.

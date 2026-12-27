@@ -38,7 +38,78 @@ describe('recovery review plan', () => {
   });
 });
 
-import { decideRestore } from '../src/recovery-review';
+import { decideRestore, draftContentEquals, groupRecoveryDrafts, planHeldRestore } from '../src/recovery-review';
+import type { DraftInput } from '../src/recovery-journal';
+
+const mkDraft = (over: Partial<DraftInput>): DraftInput => ({
+  docId: 'doc-a', pathToken: null, baseHash: null, sequence: 1, timestamp: 1000,
+  encoding: 'UTF-8', lineEnding: 'LF', cursor: 0, text: 'text', ...over,
+});
+
+describe('groupRecoveryDrafts (Batch 2)', () => {
+  it('separates held drafts from companions by manifest association', () => {
+    const held = mkDraft({ docId: 'doc-a', sequence: 3, text: 'held' });
+    const live = mkDraft({ docId: 'doc-a~live', companionFor: 'doc-a', sequence: 4, text: 'live' });
+    const other = mkDraft({ docId: 'doc-b', text: 'other' });
+    const { heldByDoc, liveByDoc } = groupRecoveryDrafts([held, live, other]);
+    expect(heldByDoc.get('doc-a')?.text).toBe('held');
+    expect(liveByDoc.get('doc-a')?.text).toBe('live');
+    expect(heldByDoc.get('doc-b')?.text).toBe('other');
+    expect(liveByDoc.has('doc-b')).toBe(false);
+  });
+
+  it('falls back to the companion id suffix when the association is absent', () => {
+    const live = mkDraft({ docId: 'doc-x~live', sequence: 2, text: 'suffix live' });
+    const { heldByDoc, liveByDoc } = groupRecoveryDrafts([live]);
+    expect(heldByDoc.size).toBe(0);
+    expect(liveByDoc.get('doc-x')?.text).toBe('suffix live');
+  });
+
+  it('keeps only the newest companion when several claim one tab', () => {
+    const older = mkDraft({ docId: 'doc-a~live', companionFor: 'doc-a', sequence: 4, timestamp: 100, text: 'older' });
+    const newer = mkDraft({ docId: 'doc-a~live', companionFor: 'doc-a', sequence: 9, timestamp: 90, text: 'newer' });
+    expect(groupRecoveryDrafts([older, newer]).liveByDoc.get('doc-a')?.text).toBe('newer');
+    expect(groupRecoveryDrafts([newer, older]).liveByDoc.get('doc-a')?.text).toBe('newer');
+  });
+
+  it('compares content without the cursor', () => {
+    const a = mkDraft({ text: 'same', cursor: 1 });
+    const b = mkDraft({ text: 'same', cursor: 9 });
+    expect(draftContentEquals(a, b)).toBe(true);
+    expect(draftContentEquals(a, mkDraft({ text: 'same', encoding: 'UTF-16 LE' }))).toBe(false);
+    expect(draftContentEquals(a, mkDraft({ text: 'diff' }))).toBe(false);
+  });
+});
+
+describe('planHeldRestore (Batch 2)', () => {
+  const relations = ['equal-hash', 'draft-newer', 'disk-newer', 'unsaved', null] as const;
+
+  it('preserves the pre-Batch-2 behaviour when only a held draft exists', () => {
+    for (const relation of relations) {
+      const expected = relation === 'disk-newer' ? 'review-held' : 'apply-held';
+      expect(planHeldRestore({ hasHeld: true, hasLive: false, snapshotHasUnsavedEdits: false, relation })).toBe(expected);
+    }
+  });
+
+  it('never applies or drops the held draft once live edits exist, whatever the relation', () => {
+    for (const relation of relations) {
+      expect(planHeldRestore({ hasHeld: true, hasLive: true, snapshotHasUnsavedEdits: false, relation }))
+        .toBe('review-held-live');
+    }
+  });
+
+  it('treats unsaved snapshot edits as live work (pre-companion snapshots)', () => {
+    expect(planHeldRestore({ hasHeld: true, hasLive: false, snapshotHasUnsavedEdits: true, relation: 'draft-newer' }))
+      .toBe('review-held-live');
+    expect(planHeldRestore({ hasHeld: true, hasLive: false, snapshotHasUnsavedEdits: true, relation: null }))
+      .toBe('review-held-live');
+  });
+
+  it('applies a companion when no held draft exists, and the snapshot when neither does', () => {
+    expect(planHeldRestore({ hasHeld: false, hasLive: true, snapshotHasUnsavedEdits: false, relation: null })).toBe('apply-live');
+    expect(planHeldRestore({ hasHeld: false, hasLive: false, snapshotHasUnsavedEdits: true, relation: 'disk-newer' })).toBe('snapshot');
+  });
+});
 
 describe('startup restore decision', () => {
   it('keeps the snapshot when there is no draft or the text is the same', () => {

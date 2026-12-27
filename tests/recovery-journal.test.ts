@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   MAX_DOCUMENT_DRAFT_BYTES, assembleJournalEntry, buildJournalEntry, chunkText, classifyDraft,
-  planGarbageCollection, nextJournalSequence, chooseRestoreText, type DraftInput, type JournalRecordSummary,
+  isValidManifest, liveBaseDocId, liveDraftDocId, pinNewestComplete, planGarbageCollection,
+  planQuotaEviction, nextJournalSequence, chooseRestoreText, type DraftInput, type JournalRecordSummary,
 } from '../src/recovery-journal';
 import { sha256 } from '../src/encoding';
 
@@ -108,6 +109,107 @@ describe('planGarbageCollection', () => {
     ];
     const doomed = planGarbageCollection(records, { perDocumentBytes: 1e9, totalBytes: 300 });
     expect(doomed).toEqual([rec('b', 1, 100, 60)]);
+  });
+});
+
+describe('companion (live edits) draft ids', () => {
+  it('derives a deterministic companion id and parses the base back out', () => {
+    expect(liveDraftDocId('doc-a')).toBe('doc-a~live');
+    expect(liveDraftDocId('doc-a~live')).toBe('doc-a~live');
+    expect(liveBaseDocId('doc-a~live')).toBe('doc-a');
+    expect(liveBaseDocId('doc-a')).toBeNull();
+    expect(liveBaseDocId('~live')).toBeNull();
+  });
+
+  it('keeps a near-limit id inside the 200-char id limit, deterministically', () => {
+    const longId = 'd'.repeat(198);
+    const companion = liveDraftDocId(longId);
+    expect(companion.length).toBeLessThanOrEqual(200);
+    expect(companion.endsWith('~live')).toBe(true);
+    expect(liveDraftDocId(longId)).toBe(companion);
+    expect(() => liveDraftDocId('')).toThrow();
+  });
+
+  it('round-trips the companion association through build and assemble', async () => {
+    const input = draft({ docId: 'doc-a~live', companionFor: 'doc-a', text: 'live edits' });
+    const { manifest, chunks } = await buildJournalEntry(input);
+    expect(manifest.companionFor).toBe('doc-a');
+    expect(isValidManifest(manifest)).toBe(true);
+    expect(await assembleJournalEntry(manifest, chunks)).toEqual(input);
+  });
+
+  it('keeps pre-companion manifests valid and free of the new field', async () => {
+    const { manifest, chunks } = await buildJournalEntry(draft());
+    expect(isValidManifest(manifest)).toBe(true);
+    expect('companionFor' in manifest).toBe(false);
+    const assembled = await assembleJournalEntry(manifest, chunks);
+    expect(assembled).toEqual(draft());
+    expect(assembled && 'companionFor' in assembled).toBe(false);
+  });
+
+  it('rejects a companion that names its own entry', async () => {
+    await expect(buildJournalEntry(draft({ companionFor: 'doc-a' }))).rejects.toThrow(/Companion/);
+    const { manifest } = await buildJournalEntry(draft());
+    expect(isValidManifest({ ...manifest, companionFor: 'doc-a' })).toBe(false);
+    expect(isValidManifest({ ...manifest, companionFor: 'someone-else' })).toBe(true);
+  });
+});
+
+describe('quota eviction and pinned retention (Batch 2)', () => {
+  const rec = (docId: string, sequence: number, timestamp: number, byteLength: number,
+    extra: Partial<JournalRecordSummary> = {}): JournalRecordSummary => ({ docId, sequence, timestamp, byteLength, ...extra });
+
+  it('pins the newest complete entry when the newest entry is structurally incomplete', () => {
+    const records = [
+      rec('a', 1, 10, 100, { chunkCount: 2, presentChunks: 2 }),
+      rec('a', 2, 20, 100, { chunkCount: 2, presentChunks: 0 }),
+    ];
+    const pinned = pinNewestComplete(records);
+    expect(pinned.filter((r) => r.pinned).map((r) => r.sequence)).toEqual([1]);
+    // Collection over the caps removes the partial entry, never the complete fallback.
+    const doomed = planGarbageCollection(pinned, { perDocumentBytes: 150, totalBytes: 1e9 });
+    expect(doomed.map((r) => r.sequence)).toEqual([2]);
+  });
+
+  it('treats a sealed newest entry (no clear chunk count) as complete and pins it', () => {
+    const records = [
+      rec('a', 1, 10, 100, { chunkCount: 1, presentChunks: 1 }),
+      rec('a', 2, 20, 100, { chunkCount: null, presentChunks: 0 }),
+    ];
+    expect(pinNewestComplete(records).filter((r) => r.pinned).map((r) => r.sequence)).toEqual([2]);
+  });
+
+  it('pins nothing when every entry is incomplete, leaving the planner fallback in charge', () => {
+    const records = [rec('a', 1, 10, 100, { chunkCount: 3, presentChunks: 1 })];
+    const pinned = pinNewestComplete(records);
+    expect(pinned[0].pinned).toBeUndefined();
+    expect(planGarbageCollection(pinned, { perDocumentBytes: 1, totalBytes: 1 })).toEqual([]);
+  });
+
+  it('does not mutate the records it pins', () => {
+    const records = [rec('a', 1, 10, 100, { chunkCount: 1, presentChunks: 1 })];
+    pinNewestComplete(records);
+    expect(records[0].pinned).toBeUndefined();
+  });
+
+  it('evicts oldest reclaimable entries until the incoming draft fits', () => {
+    const records = [
+      rec('a', 1, 100, 40), rec('a', 2, 400, 40),
+      rec('b', 1, 200, 40), rec('b', 2, 500, 40),
+    ];
+    expect(planQuotaEviction(records, 50).map((r) => [r.docId, r.sequence])).toEqual([['a', 1], ['b', 1]]);
+    expect(planQuotaEviction(records, 0)).toEqual([]);
+    expect(planQuotaEviction(records, Infinity).map((r) => [r.docId, r.sequence])).toEqual([['a', 1], ['b', 1]]);
+  });
+
+  it('never evicts a pinned entry, even when a newer entry exists for the same document', () => {
+    const records = [rec('a', 1, 100, 40, { pinned: true }), rec('a', 2, 200, 40)];
+    expect(planQuotaEviction(records, Infinity).map((r) => r.sequence)).toEqual([2]);
+  });
+
+  it('rejects a negative or NaN incoming size', () => {
+    expect(() => planQuotaEviction([], -1)).toThrow();
+    expect(() => planQuotaEviction([], Number.NaN)).toThrow();
   });
 });
 
