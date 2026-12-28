@@ -52,7 +52,7 @@
     "@tauri-apps/plugin-fs": "^2.8.0",
     "@tauri-apps/plugin-http": "^2.10.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
-    "diff": "^9.0.0",
+    "diff": "^10.0.1",
     "markdown-it": "^14.3.4"
   },
   "devDependencies": {
